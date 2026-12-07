@@ -97,7 +97,29 @@ def _duration(seconds: float) -> str:
     seconds = int(seconds)
     hours, rest = divmod(seconds, 3600)
     minutes, secs = divmod(rest, 60)
-    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
+
+
+ETA_WINDOW = 300  # seconds of recent compile progress used for the time estimate
+
+
+def estimate_remaining(samples: list[tuple[float, float]], now: float) -> float | None:
+    """Seconds left from the recent compile rate; None until there is enough signal.
+
+    CMake's percentage counts files, not time, and GROMACS's slow CUDA/SIMD kernels
+    come late, so the rate over the last few minutes beats the whole-run average.
+    """
+    if len(samples) < 2 or samples[-1][1] < 0.03:
+        return None
+    recent = [s for s in samples if now - s[0] <= ETA_WINDOW] or samples[-2:]
+    start = recent[0] if len(recent) >= 2 else samples[-2]
+    end = samples[-1]
+    if end[0] - start[0] < 30 or end[1] <= start[1]:
+        return None
+    rate = (end[1] - start[1]) / (end[0] - start[0])
+    return (1 - end[1]) / rate
 
 
 class HomePane(Horizontal):
@@ -156,6 +178,7 @@ class HomePane(Horizontal):
         self.build_state: tuple[str, float | None] = ("", None)
         self.build_started = 0.0
         self.compile_started = 0.0
+        self.compile_samples: list[tuple[float, float]] = []
         self.lock = threading.Lock()
         self.can_build = platform.system() == "Linux"
 
@@ -584,6 +607,7 @@ class HomePane(Horizontal):
         self._set_build_controls(running=True)
         self.build_started = time.monotonic()
         self.compile_started = 0.0
+        self.compile_samples = []
         self.builder = gb.GromacsBuilder(plan, self._queue_line, self._queue_progress)
         self._build_worker(self.builder)
 
@@ -602,6 +626,9 @@ class HomePane(Horizontal):
         with self.lock:
             if phase == "Compile" and not self.compile_started:
                 self.compile_started = time.monotonic()
+            if phase == "Compile" and fraction is not None and (
+                    not self.compile_samples or fraction > self.compile_samples[-1][1]):
+                self.compile_samples.append((time.monotonic(), fraction))
             self.build_state = (phase, fraction)
 
     def _flush_build_output(self) -> None:
@@ -625,9 +652,15 @@ class HomePane(Horizontal):
         if fraction is not None:
             text.append(f" · {fraction * 100:.0f}%")
         text.append(f" · elapsed {_duration(time.monotonic() - self.build_started)}", style="dim")
-        if phase == "Compile" and fraction and fraction >= 0.03 and self.compile_started:
-            spent = time.monotonic() - self.compile_started
-            text.append(f" · about {_duration(spent * (1 - fraction) / fraction)} left", style="dim")
+        if phase == "Compile":
+            with self.lock:
+                samples = list(self.compile_samples)
+            remaining = estimate_remaining(samples, time.monotonic())
+            if remaining is None:
+                text.append(" · estimating time left…", style="dim")
+            else:
+                minutes = max(1, round(remaining / 60))
+                text.append(f" · roughly {minutes} min left (GPU kernels near the end compile slower)", style="dim")
         self.query_one("#build-phase", Static).update(text)
 
     @work(thread=True, exclusive=True, group="gromacs-build")
