@@ -452,14 +452,20 @@ def _requirement_specs() -> dict[str, str]:
 
 
 def install_python_package(spec: str) -> tuple[bool, str]:
-    """Install one requirement with pip into the interpreter running this app.
+    """Install one requirement with pip into the interpreter running this app."""
+    return install_python_packages([spec])
+
+
+def install_python_packages(specs: Sequence[str]) -> tuple[bool, str]:
+    """Install requirements with pip into the interpreter running this app.
 
     The interpreter is the same one the environment checks inspect, so a
     successful install is visible to the next scan without restarting.
     """
+    spec = ", ".join(specs)
     command = [
         sys.executable, "-m", "pip", "install",
-        "--disable-pip-version-check", "--progress-bar", "off", spec,
+        "--disable-pip-version-check", "--progress-bar", "off", *specs,
     ]
     try:
         result = subprocess.run(command, check=False, capture_output=True, text=True)

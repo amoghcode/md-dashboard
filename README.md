@@ -1,25 +1,37 @@
 # MD Dashboard Prototype
 
-A Textual terminal prototype for molecular-dynamics project setup and GROMACS
-run monitoring. The overview summarizes the current Python and GROMACS
-environment. Separate tabs provide setup guidance, GROMACS command
-verification, monitoring for existing `mdrun` logs, and an analysis workspace
-placeholder for methods that will be supplied later.
+A Textual terminal prototype for setting up, running, monitoring and analysing
+GROMACS molecular-dynamics simulations. It has five tabs:
 
-## Features
+| Tab | Purpose | State |
+| --- | --- | --- |
+| Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, and download + build of any official GROMACS release for CPU or NVIDIA GPU | available |
+| GROMACS-TUI | Prepare a system by hand: box, solvate, ions, minimise, equilibrate, production | planned |
+| Run | Run systems from GROMACS-TUI or ready-made CHARMM-GUI folders | planned (prepared-system runner available) |
+| Monitor | Live dashboard for running simulations | single log |
+| Analysis | Structural and thermodynamic analysis, step by step or automated | RMSD, RMSF, RoG |
 
-- Tabbed Textual interface with a combined overview, setup, GROMACS, and monitor screens
-- Environment overview for Python, project packages, GROMACS, and WSL2
-- Install Python requirements in the project `.venv` after confirmation
-- Install GROMACS after confirmation, choosing a CUDA source build for compatible NVIDIA GPUs when supported
-- Verify and save a GROMACS executable command in per-user settings
-- Analysis tab with Structural and Thermodynamic categories; Structural reveals inert RMSD, RMSF, and RoG placeholder buttons
-- Current step, simulated time, progress percentage, speed, and ETA
-- Latest temperature and pressure parsed from the GROMACS log
-- Warning and LINCS warning detection
-- Waiting, starting, running, complete, and error states
-- Live dashboard, one-shot output, and JSON output
-- Safe handling of missing, empty, and partially written logs
+## Home tab
+
+- **Python packages**: required, development and optional packages with their status. Each missing
+  package has an **Install** button (pip, into the Python running the dashboard, using the version
+  range in `requirements.txt`); **Install all missing** does them together.
+- **GROMACS on this machine**: the detected or saved `gmx`, its version and GPU support. Verify and
+  save a different command or executable as the default.
+- **Get and build GROMACS**: the newest release is read from the official download page
+  (manual.gromacs.org), together with its published MD5; older series are selectable. Choose
+  **CPU only** or **GPU (NVIDIA CUDA)** and an install folder (default
+  `~/software/gromacs-<version>-<cpu|cuda>`).
+  - **Check prerequisites** verifies CMake 3.28+, GCC 11+, make, disk space, memory and, for GPU
+    builds, an NVIDIA GPU (compute capability 5.0+), CUDA 12.1+ and a host compiler that nvcc accepts
+    (the newest installed g++ that compiles a test kernel is chosen, e.g. g++-13 for CUDA 12.4).
+    Missing apt packages can be installed from the dashboard; this is the only step that uses sudo.
+  - **Download and build** downloads the source archive, checks the MD5, configures with CMake
+    (`GMX_BUILD_OWN_FFTW=ON`), compiles, installs as your user, checks `gmx --version` (and CUDA
+    support for GPU builds) and saves the new `gmx` as the default. Output streams live with a
+    progress bar and time estimate; the build can be cancelled. The full log is kept in
+    `<install folder>/md-dashboard-build.log` and the temporary build folder is removed on success.
+  - Building requires Linux; on Windows run the dashboard inside WSL (Ubuntu).
 
 ## Install and run
 
@@ -47,20 +59,11 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-Setup builds the lab default GROMACS 2026.2 from source for both CPU and NVIDIA
-CUDA modes. Builds run as the normal Linux/WSL user and install separately under
-~/software/gromacs-2026.2-cpu or ~/software/gromacs-2026.2-gpu. Only prerequisite
-packages require sudo. Existing directories are preserved, and the verified
-command is saved for subsequent use.
-
-Preflight requires at least 2 GiB available RAM and 6 GiB free space in HOME,
-CMake 3.28+, and working C/C++ compilers. Parallelism is limited by available
-memory and cores (maximum four jobs). CUDA compiles a small test with the selected
-CXX compiler before downloading GROMACS; unsupported combinations stop with
-guidance to set CC/CXX. The build configuration and version output are retained
-in the installation directory. A version check verifies the binary, not a real
-GPU simulation. Use the GROMACS screen to select other existing installations.
-CPU fallback remains explicit in the setup plan when GPU prerequisites are unsupported.
+Then launch `python dashboard.py` and use the Home tab to install any missing
+packages and to download and build GROMACS (see *Home tab* above). Only the
+optional prerequisite install step uses sudo; GROMACS itself is built and
+installed as your user. A version check verifies the binary, not a real GPU
+simulation.
 
 ## Usage
 
@@ -154,7 +157,10 @@ fatal-error logs, plus unit conversion, speed, ETA, and restarted simulations.
 ```text
 dashboard.py   Rich log dashboard and command-line interface
 environment.py Python dependency and GROMACS inspection/configuration
-tui.py         Textual app, environment screens, and setup guide
+tui.py         Textual app shell and tabs (Monitor, Analysis, placeholders)
+home_tab.py    Home tab: overview, packages, GROMACS detection and build UI
+gromacs_build.py  Release lookup, prerequisite checks, and the GROMACS builder
+ui_common.py   Shared dialog and table helpers
 monitor.py     Repeated observations and live metric coordination
 parser.py      MDP, progress, energy, warning, and status parsing
 metrics.py     Speed and ETA calculations
@@ -164,9 +170,11 @@ tests/         Parser and calculation tests
 
 ## Limitations
 
-- CPU GROMACS installation uses the configured Debian/Ubuntu repository package;
-  CUDA builds use the pinned GROMACS 2026.4 source release. The installer does
-  not edit shell profiles automatically.
+- GROMACS builds need Linux (or WSL) and an internet connection; GPU builds
+  support NVIDIA CUDA only. The builder does not edit shell profiles; the new
+  `gmx` path is saved in the dashboard settings.
+- The older plan-based installer in `environment.py` (`gromacs_install_plan`,
+  `install_gromacs`) is no longer used by the TUI and is kept for its tests.
 - It monitors existing GROMACS logs; it does not prepare or launch simulations.
 - Temperature and pressure are parsed from log text.
 - A static partial log cannot reveal speed. Live speed requires observing it
