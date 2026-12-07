@@ -43,7 +43,8 @@ TAB_GUIDE = (
     ("GROMACS-TUI", "Build a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production) "
                     "or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber), with checks after each step.",
      "ready"),
-    ("Monitor", "Live dashboard for running simulations (one log today; several jobs planned).", "partial"),
+    ("Monitor", "Every running mdrun on this machine and any watched logs or folders, live: progress, ns/day, "
+                "time left, stop with checkpoint.", "ready"),
     ("Analysis", "Structural and thermodynamic analysis, one step at a time or automated.", "partial"),
 )
 TAB_STATE_STYLE = {"ready": ("available", "green"), "partial": ("in progress", "yellow"), "planned": ("planned", "dim")}

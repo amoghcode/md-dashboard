@@ -1,20 +1,18 @@
 from __future__ import annotations
 
 import shlex
-from pathlib import Path
-from typing import Any
 
 from environment import EnvironmentReport
 from rich.console import Group
 from rich.panel import Panel
 from rich.table import Table
-from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Footer, Header, Input, Static, TabbedContent, TabPane
 
 from gromacs_tui_tab import GromacsPrepPane
 from home_tab import HomePane
+from monitor_tab import MonitorPane
 from ui_common import render_checks
 
 
@@ -67,10 +65,6 @@ class MDPipelineApp(App[None]):
     TabPane > VerticalScroll {
         height: 1fr;
     }
-    #monitor-actions {
-        height: auto;
-        margin: 1 0;
-    }
     #analysis-intro, .planned {
         height: auto;
         margin-bottom: 1;
@@ -87,25 +81,11 @@ class MDPipelineApp(App[None]):
         color: $text-muted;
         margin-top: 1;
     }
-    #monitor-status {
-        height: auto;
-        color: $text-muted;
-        margin: 1 0;
-    }
-    #monitor-view {
-        height: 1fr;
-        min-height: 12;
-        border: round $primary;
-        padding: 1;
-    }
     """
 
     def __init__(self) -> None:
         super().__init__()
         self.report: EnvironmentReport | None = None
-        self.monitor: Any | None = None
-        self.monitor_log_path: Path | None = None
-        self.monitor_refresh_in_progress = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -115,16 +95,7 @@ class MDPipelineApp(App[None]):
             with TabPane("GROMACS-TUI", id="gromacs-tui"):
                 yield GromacsPrepPane()
             with TabPane("Monitor", id="monitor"):
-                with VerticalScroll():
-                    yield Static("Watch an existing GROMACS log.")
-                    yield Static("GROMACS log path", classes="field-label")
-                    yield Input(placeholder="/path/to/md.log", id="monitor-log-path")
-                    yield Static("Optional MDP file", classes="field-label")
-                    yield Input(placeholder="/path/to/run.mdp", id="monitor-mdp-path")
-                    with Horizontal(id="monitor-actions"):
-                        yield Button("Start monitoring", id="start-monitor", variant="primary")
-                    yield Static("Enter a log path to begin.", id="monitor-status")
-                    yield Static("", id="monitor-view")
+                yield MonitorPane()
             with TabPane("Analysis", id="analysis"):
                 with VerticalScroll():
                     yield Static(
@@ -142,9 +113,6 @@ class MDPipelineApp(App[None]):
                             yield Button("RoG", id="analysis-rog")
         yield Footer()
 
-    def on_mount(self) -> None:
-        self.set_interval(2.0, self._refresh_monitor)
-
     def action_refresh_environment(self) -> None:
         self.query_one(HomePane).scan()
 
@@ -159,52 +127,6 @@ class MDPipelineApp(App[None]):
             self.push_screen(WorkflowScreen(mode, self.gromacs_command_text()))
         elif button_id == "analysis-structural":
             self.query_one("#analysis-structural-view", Vertical).display = True
-        elif button_id == "start-monitor":
-            self._start_monitor()
-
-    def _start_monitor(self) -> None:
-        raw_log = self.query_one("#monitor-log-path", Input).value.strip().strip('"')
-        raw_mdp = self.query_one("#monitor-mdp-path", Input).value.strip().strip('"')
-        if not raw_log:
-            self.query_one("#monitor-status", Static).update("Enter a GROMACS log path first.")
-            return
-        from monitor import SimulationMonitor
-
-        self.monitor_log_path = Path(raw_log).expanduser()
-        mdp_path = Path(raw_mdp).expanduser() if raw_mdp else None
-        self.monitor = SimulationMonitor(self.monitor_log_path, mdp_path)
-        self.query_one("#monitor-status", Static).update(f"Monitoring {self.monitor_log_path}")
-        self._refresh_monitor()
-
-    def _refresh_monitor(self) -> None:
-        if (
-            self.monitor is None
-            or self.monitor_log_path is None
-            or self.monitor_refresh_in_progress
-        ):
-            return
-        self.monitor_refresh_in_progress = True
-        self._monitor_worker(self.monitor, self.monitor_log_path)
-
-    @work(thread=True, exclusive=True)
-    def _monitor_worker(self, monitor: Any, log_path: Path) -> None:
-        from dashboard import build_dashboard
-
-        try:
-            snapshot = monitor.snapshot()
-            renderable = build_dashboard(snapshot, log_path)
-        except Exception as error:
-            self.call_from_thread(self._show_monitor_error, str(error))
-            return
-        self.call_from_thread(self._show_monitor_renderable, renderable)
-
-    def _show_monitor_renderable(self, renderable: Any) -> None:
-        self.query_one("#monitor-view", Static).update(renderable)
-        self.monitor_refresh_in_progress = False
-
-    def _show_monitor_error(self, message: str) -> None:
-        self.query_one("#monitor-status", Static).update(f"Monitor refresh failed: {message}")
-        self.monitor_refresh_in_progress = False
 
 
 def launch_tui() -> None:

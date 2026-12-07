@@ -7,7 +7,7 @@ GROMACS molecular-dynamics simulations. It has five tabs:
 | --- | --- | --- |
 | Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, and download + build of any official GROMACS release for CPU or NVIDIA GPU | available |
 | GROMACS-TUI | Build and run a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production), or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber) with its own protocol; checks after each step | available |
-| Monitor | Live dashboard for running simulations | single log |
+| Monitor | Every mdrun running on this machine plus watched logs and folders, in one live table with the detailed dashboard for the selected run | available |
 | Analysis | Structural and thermodynamic analysis, step by step or automated | RMSD, RMSF, RoG |
 
 ## Home tab
@@ -102,6 +102,32 @@ The force field is taken from the topology: an `#include`d `<name>.ff`, or for C
 `toppar/forcefield.itp` from its `[ defaults ]` 1-4 scaling (CHARMM 1.0/1.0, Amber 0.5/0.8333,
 OPLS 0.5/0.5). CHARMM-GUI minimises for a fixed number of steps and goes on to restrained equilibration
 whether or not Fmax reached `emtol`; for ready-made systems this is therefore a warning, not a failure.
+
+## Monitor tab
+
+- **Runs on this machine are found automatically**: every `mdrun` process (`gmx`, `gmx_mpi` or
+  `mdrun`, started from the dashboard, a terminal or a script) is read from `/proc` — its folder, its
+  log (`-g`, `-deffnm`, or `md.log`; `-noappend` part files resolved) and any `-nsteps` override. MPI
+  ranks of one run show as one row. Runs that end stay in the list for the session.
+- **Watch** adds a log file or a folder (searched four levels deep and rescanned every 30 s), e.g. a
+  drive of production runs or a folder synced from a cluster. Only real mdrun logs are picked up (files
+  that start with the mdrun banner). The watch list is saved in the dashboard settings.
+- **The table** shows, for each run: status, progress, simulated / target time, ns/day, time left,
+  temperature, warnings and how long ago the log was last written; the GPU line above shows
+  utilisation and memory (`nvidia-smi`).
+- **Speed** is measured from the log itself: simulated time since the last `Started mdrun` divided by
+  the wall time from that start to the latest write. It is available as soon as a run is found and is
+  not confused by earlier segments of a continued run.
+- **Status**: *running* (an mdrun on this machine writes the log), *complete*, *stopped* (stopped by a
+  signal — the log's `Received the TERM signal` — or its process ended this session), *error* (fatal
+  error in the log), and *not running here* for unfinished logs with no local process: they may be
+  running on another machine or have stopped; *Last write* tells which.
+- **The selected run** is shown with the repository's dashboard panels plus its folder, PID, running time
+  and command line. **Stop run** sends SIGTERM so mdrun writes a checkpoint; for a GROMACS-TUI step it
+  goes through the project, so the step is recorded as stopped and can be continued. **Open in
+  GROMACS-TUI** opens the run's project.
+- Logs are read incrementally (only new bytes); a large log is caught up at most 32 MB per refresh
+  while its row shows the end of the file, so one huge log never stalls the others.
 
 ## Install and run
 
@@ -215,8 +241,8 @@ For a manual TUI smoke check, launch `python dashboard.py` and:
    optionally save the verified command.
 4. Open Analysis and select Structural to reveal RMSD, RMSF, and RoG buttons.
    Confirm that selecting these buttons or Thermodynamic has no effect.
-5. Open Monitor, enter a GROMACS log path and optional MDP path, then start
-   monitoring. Use a real existing log to see parsed progress and metrics.
+5. Start an mdrun (from GROMACS-TUI or a terminal) and open Monitor: it appears within two seconds.
+   Watch a folder of finished runs to see them listed as complete.
 6. Press `Ctrl+Q` to exit.
 
 The automated tests cover completed, partial, empty, missing, warning, and
@@ -228,6 +254,8 @@ fatal-error logs, plus unit conversion, speed, ETA, and restarted simulations.
 dashboard.py   Rich log dashboard and command-line interface
 environment.py Python dependency and GROMACS inspection/configuration
 tui.py         Textual app shell and tabs (Home, GROMACS-TUI, Monitor, Analysis)
+jobs.py        Monitor: mdrun process discovery, incremental log following, run status
+monitor_tab.py Monitor tab UI
 home_tab.py    Home tab: overview, packages, GROMACS detection and build UI
 gromacs_build.py  Release lookup, prerequisite checks, and the GROMACS builder
 ui_common.py   Shared dialog and table helpers
@@ -252,7 +280,5 @@ tests/         Parser and calculation tests
   CHARMM-GUI and run as a ready-made system. Enhanced sampling is not covered.
 - Time steps above 2 fs (hydrogen mass repartitioning) must be set by editing the MDP.
 - Temperature and pressure are parsed from log text.
-- A static partial log cannot reveal speed. Live speed requires observing it
-  grow.
-- An unfinished log with progress is shown as running even if its external
-  process stopped between refreshes.
+- The Monitor sees processes of this machine only (inside WSL: Linux processes, not Windows ones).
+  Runs elsewhere are followed through their logs and shown as *not running here*.
