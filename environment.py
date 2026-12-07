@@ -37,6 +37,7 @@ class EnvironmentCheck:
     status: str
     detail: str
     recommendation: str | None = None
+    install_spec: str | None = None
 
 
 @dataclass(frozen=True)
@@ -432,12 +433,13 @@ def save_gromacs_command(command: Sequence[str], version: str | None) -> Path:
     return path
 
 
-def _requirement_names() -> tuple[str, ...]:
+def _requirement_specs() -> dict[str, str]:
+    """Map each normalised requirement name to its full pip specifier line."""
     requirements = Path(__file__).with_name("requirements.txt")
     if not requirements.exists():
-        return ("rich",)
+        return {"rich": "rich"}
 
-    names: list[str] = []
+    specs: dict[str, str] = {}
     for raw_line in requirements.read_text(encoding="utf-8").splitlines():
         line = raw_line.split("#", 1)[0].strip()
         if not line or line.startswith(("-", ".")):
@@ -445,22 +447,51 @@ def _requirement_names() -> tuple[str, ...]:
         match = re.match(r"([A-Za-z0-9_.-]+)", line)
         if match:
             name = match.group(1).replace("_", "-").lower()
-            if name not in names:
-                names.append(name)
-    return tuple(names or ("rich",))
+            specs.setdefault(name, line)
+    return specs or {"rich": "rich"}
 
 
-def _package_check(name: str, *, optional: bool = False) -> EnvironmentCheck:
+def install_python_package(spec: str) -> tuple[bool, str]:
+    """Install one requirement with pip into the interpreter running this app.
+
+    The interpreter is the same one the environment checks inspect, so a
+    successful install is visible to the next scan without restarting.
+    """
+    command = [
+        sys.executable, "-m", "pip", "install",
+        "--disable-pip-version-check", "--progress-bar", "off", spec,
+    ]
+    try:
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
+    except OSError as error:
+        return False, f"Could not start pip: {error}"
+    importlib.invalidate_caches()
+    if result.returncode == 0:
+        return True, f"Installed {spec} into {sys.executable}."
+    output = (result.stderr.strip() or result.stdout.strip())
+    if "externally-managed-environment" in output:
+        return False, (
+            f"pip refused to install {spec}: this Python ({sys.executable}) is managed by the operating "
+            "system. Use the Setup tab to create the project .venv, then launch the app with that Python."
+        )
+    tail = "\n".join(output.splitlines()[-6:])
+    return False, f"pip could not install {spec} (exit {result.returncode}).\n{tail}".strip()
+
+
+def _package_check(name: str, *, optional: bool = False, spec: str | None = None) -> EnvironmentCheck:
     try:
         version = importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         if optional:
-            return EnvironmentCheck(name, "optional", "Not installed; this package is optional.")
+            return EnvironmentCheck(
+                name, "optional", "Not installed; this package is optional.", install_spec=spec or name
+            )
         return EnvironmentCheck(
             name,
             "missing",
             "Not installed in the active Python environment.",
             "Install the project requirements in the environment used to launch the app.",
+            install_spec=spec or name,
         )
     return EnvironmentCheck(
         name,
@@ -591,12 +622,12 @@ def inspect_environment() -> EnvironmentReport:
         None if python_ok else "Python 3.10 or newer is required by this codebase.",
     )
 
-    package_names = _requirement_names()
+    specs = _requirement_specs()
     required = tuple(
-        _package_check(name) for name in package_names if name not in DEVELOPMENT_PACKAGES
+        _package_check(name, spec=spec) for name, spec in specs.items() if name not in DEVELOPMENT_PACKAGES
     )
     development = tuple(
-        _package_check(name) for name in package_names if name in DEVELOPMENT_PACKAGES
+        _package_check(name, spec=spec) for name, spec in specs.items() if name in DEVELOPMENT_PACKAGES
     )
     optional = tuple(_package_check(name, optional=True) for name in OPTIONAL_PACKAGES)
 

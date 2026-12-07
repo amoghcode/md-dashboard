@@ -17,6 +17,7 @@ from environment import (
     gromacs_install_plan,
     install_gromacs,
     inspect_environment,
+    install_python_package,
     probe_gromacs,
     save_gromacs_command,
 )
@@ -84,6 +85,22 @@ def build_environment_view(report: EnvironmentReport) -> Group:
     if report.optional_packages:
         sections.append(_render_checks(report.optional_packages, "Optional analysis packages"))
     return Group(*sections)
+
+
+def build_system_checks(report: EnvironmentReport) -> Panel:
+    checks = [report.python_check, report.gromacs_check]
+    if report.wsl_check:
+        checks.append(report.wsl_check)
+    return _render_checks(tuple(checks), "System checks")
+
+
+def package_sections(report: EnvironmentReport) -> list[tuple[str, tuple[EnvironmentCheck, ...]]]:
+    sections = [("Required Python packages", report.required_packages)]
+    if report.development_packages:
+        sections.append(("Development packages", report.development_packages))
+    if report.optional_packages:
+        sections.append(("Optional analysis packages", report.optional_packages))
+    return sections
 
 
 def build_home(report: EnvironmentReport) -> Group:
@@ -355,6 +372,51 @@ class MDPipelineApp(App[None]):
         height: auto;
         margin-bottom: 1;
     }
+    #package-sections {
+        height: auto;
+    }
+    .package-section {
+        height: auto;
+        border: round ansi_blue;
+        border-title-align: center;
+        border-title-color: ansi_blue;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+    .package-row {
+        height: auto;
+        min-height: 1;
+    }
+    .package-header {
+        text-style: bold;
+        border-bottom: solid $foreground 50%;
+    }
+    .package-name {
+        width: 16;
+        color: ansi_cyan;
+    }
+    .package-header .package-name {
+        color: $foreground;
+    }
+    .package-status {
+        width: 12;
+    }
+    .package-detail {
+        width: 1fr;
+    }
+    .package-action {
+        width: 14;
+        height: auto;
+    }
+    .package-action Button {
+        margin: 0;
+        min-width: 12;
+    }
+    #package-status {
+        height: auto;
+        color: $text-muted;
+        margin: 1 0;
+    }
     #setup-actions, #gromacs-actions, #monitor-actions {
         height: auto;
         margin: 1 0;
@@ -397,6 +459,9 @@ class MDPipelineApp(App[None]):
         self.monitor: Any | None = None
         self.monitor_log_path: Path | None = None
         self.monitor_refresh_in_progress = False
+        self.package_install_targets: dict[str, EnvironmentCheck] = {}
+        self.package_render_generation = 0
+        self.package_install_in_progress = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -410,6 +475,8 @@ class MDPipelineApp(App[None]):
                         )
                     with VerticalScroll(id="overview-right"):
                         yield Static("Environment scan running…", id="environment-view")
+                        yield Vertical(id="package-sections")
+                        yield Static("", id="package-status")
                         yield Button("Refresh checks", id="refresh-environment", variant="primary")
             with TabPane("Setup", id="setup"):
                 with VerticalScroll():
@@ -477,7 +544,8 @@ class MDPipelineApp(App[None]):
         self.report = report
         self.gromacs_install_plan = install_plan
         self.query_one("#home-summary", Static).update(build_home(report))
-        self.query_one("#environment-view", Static).update(build_environment_view(report))
+        self.query_one("#environment-view", Static).update(build_system_checks(report))
+        self._render_package_sections(report)
         self.query_one("#setup-copy", Static).update(
             Group(*_setup_instructions(report, self.gromacs_install_plan, install_problem))
         )
@@ -503,12 +571,111 @@ class MDPipelineApp(App[None]):
         if command_input.value == "gmx" and report.installation:
             command_input.value = shlex.join(report.installation.command)
 
+    def _render_package_sections(self, report: EnvironmentReport) -> None:
+        """Rebuild the package tables as widgets so missing packages get an Install button."""
+        container = self.query_one("#package-sections", Vertical)
+        container.remove_children()
+        # Old widgets are removed asynchronously; a fresh id prefix avoids duplicate ids.
+        self.package_render_generation += 1
+        prefix = f"install-package-{self.package_render_generation}"
+        self.package_install_targets = {}
+        sections: list[Vertical] = []
+        for title, checks in package_sections(report):
+            rows: list[Horizontal] = [
+                Horizontal(
+                    Static("Check", classes="package-name"),
+                    Static("Status", classes="package-status"),
+                    Static("Details", classes="package-detail"),
+                    Static("", classes="package-action"),
+                    classes="package-row package-header",
+                )
+            ]
+            for check in checks:
+                if check.install_spec:
+                    button_id = f"{prefix}-{len(self.package_install_targets)}"
+                    self.package_install_targets[button_id] = check
+                    action = Vertical(
+                        Button(
+                            "Install",
+                            id=button_id,
+                            variant="success",
+                            compact=True,
+                            disabled=self.package_install_in_progress,
+                        ),
+                        classes="package-action",
+                    )
+                else:
+                    action = Static("", classes="package-action")
+                rows.append(
+                    Horizontal(
+                        Static(check.name, classes="package-name"),
+                        Static(_status_text(check), classes="package-status"),
+                        Static(check.detail, classes="package-detail"),
+                        action,
+                        classes="package-row",
+                    )
+                )
+            section = Vertical(*rows, classes="package-section")
+            section.border_title = title
+            sections.append(section)
+        container.mount_all(sections)
+
+    def _request_package_install(self, check: EnvironmentCheck) -> None:
+        if self.package_install_in_progress:
+            self.notify("A package installation is already running.", severity="warning")
+            return
+        spec = check.install_spec or check.name
+        in_venv = sys.prefix != sys.base_prefix
+        location = (
+            f"the virtual environment at {sys.prefix}"
+            if in_venv
+            else f"the Python at {sys.executable} (not a virtual environment)"
+        )
+        self.push_screen(
+            ConfirmDialog(
+                f"Install {spec} with pip into {location}?\n\n"
+                "pip downloads the package and its dependencies from PyPI. Checks refresh when it finishes."
+            ),
+            lambda confirmed: self._start_package_install(check) if confirmed else None,
+        )
+
+    def _start_package_install(self, check: EnvironmentCheck) -> None:
+        spec = check.install_spec or check.name
+        self.package_install_in_progress = True
+        # A refresh may have re-rendered the rows since the dialog opened; buttons that are
+        # not mounted yet are created disabled because package_install_in_progress is set.
+        for button_id, target in self.package_install_targets.items():
+            for button in self.query(f"#{button_id}").results(Button):
+                button.disabled = True
+                if target.name == check.name:
+                    button.label = "Installing…"
+        self.query_one("#package-status", Static).update(
+            f"Installing {spec} with pip… this can take a minute for large packages."
+        )
+        self._package_install_worker(spec)
+
+    @work(thread=True, group="package-install")
+    def _package_install_worker(self, spec: str) -> None:
+        ok, message = install_python_package(spec)
+        self.call_from_thread(self._finish_package_install, ok, message)
+
+    def _finish_package_install(self, ok: bool, message: str) -> None:
+        self.package_install_in_progress = False
+        self.query_one("#package-status", Static).update(
+            Text(message, style="green" if ok else "red")
+        )
+        self.notify(message.splitlines()[0], severity="information" if ok else "error")
+        self.action_refresh_environment()
+
     def action_refresh_environment(self) -> None:
         self.query_one("#environment-view", Static).update("Refreshing environment checks…")
         self._scan_environment()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
+        if button_id in self.package_install_targets:
+            self._request_package_install(self.package_install_targets[button_id])
+            return
         if button_id in {"analysis-rmsd", "analysis-rmsf", "analysis-rog", "run-simulation"}:
             from workflow_ui import WorkflowScreen
             mode = {"analysis-rmsd":"RMSD", "analysis-rmsf":"RMSF", "analysis-rog":"RoG", "run-simulation":"Simulation"}[button_id]
