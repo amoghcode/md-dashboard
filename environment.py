@@ -506,10 +506,62 @@ def _package_check(name: str, *, optional: bool = False, spec: str | None = None
     )
 
 
+GMXRC_VARIABLES = ("GMXBIN", "GMXLDLIB", "GMXMAN", "GMXDATA")
+
+
+def gromacs_prefix(command: Sequence[str]) -> Path | None:
+    """Install prefix of a native gmx command (…/prefix/bin/gmx), or None (e.g. WSL launchers)."""
+    if not command:
+        return None
+    executable = command[0]
+    located = executable if os.path.isabs(executable) else shutil.which(executable)
+    if not located:
+        return None
+    path = Path(located).resolve()
+    return path.parent.parent if path.parent.name == "bin" else None
+
+
+def gromacs_environment(command: Sequence[str], base: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for running `command` without another GROMACS install leaking in.
+
+    A sourced GMXRC exports LD_LIBRARY_PATH and GMXDATA/GMXBIN/... for one install.
+    LD_LIBRARY_PATH outranks a binary's own RUNPATH, so a different gmx would load
+    that install's libgromacs (and read its data files). Entries belonging to other
+    GROMACS installs are dropped; everything else is kept.
+    """
+    env = dict(os.environ if base is None else base)
+    prefix = gromacs_prefix(command)
+    if prefix is None:
+        return env
+
+    def belongs_elsewhere(value: str) -> bool:
+        try:
+            resolved = Path(value).expanduser().resolve()
+        except OSError:
+            return False
+        return resolved != prefix and prefix not in resolved.parents
+
+    library_paths = [entry for entry in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if entry]
+    kept = [
+        entry for entry in library_paths
+        if not (belongs_elsewhere(entry) and any(Path(entry).expanduser().glob("libgromacs*.so*")))
+    ]
+    if kept != library_paths:
+        if kept:
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(kept)
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    for variable in GMXRC_VARIABLES:
+        if variable in env and belongs_elsewhere(env[variable]):
+            env.pop(variable)
+    return env
+
+
 def probe_gromacs(command: Sequence[str], source: str = "configured") -> GromacsInstallation | None:
     try:
         result = subprocess.run(
             [*command, "--version"],
+            env=gromacs_environment(command),
             capture_output=True,
             text=True,
             encoding="utf-8",

@@ -463,14 +463,24 @@ class GromacsBuilder:
 
         self.progress("Check", None)
         gmx = plan.prefix / "bin" / "gmx"
-        result = _run([str(gmx), "--version"], timeout=60)
-        if not result or result.returncode != 0:
+        from environment import gromacs_environment
+        try:
+            result = subprocess.run([str(gmx), "--version"], capture_output=True, text=True, timeout=60,
+                                    check=False, errors="replace", env=gromacs_environment((str(gmx),)))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f"{gmx} --version did not run after installation ({error}).") from None
+        if result.returncode != 0:
             raise RuntimeError(f"{gmx} --version did not run after installation.")
         version_text = result.stdout + result.stderr
         (plan.prefix / "build-info.txt").write_text(version_text, encoding="utf-8")
         for line in version_text.splitlines():
             if re.match(r"\s*(GROMACS version|GPU support|SIMD instructions|C\+\+ compiler|CUDA compiler):", line):
                 self._emit(line.strip())
+        reported = re.search(r"GROMACS version:\s*(\S+)", version_text)
+        if not reported or reported.group(1) != release.version:
+            raise RuntimeError(
+                f"the installed gmx reports version {reported.group(1) if reported else 'unknown'}, "
+                f"expected {release.version}; it may be loading another install's libgromacs.")
         if plan.mode == "gpu" and not re.search(r"GPU support:\s*CUDA", version_text):
             raise RuntimeError("the installed gmx does not report CUDA GPU support.")
         return gmx

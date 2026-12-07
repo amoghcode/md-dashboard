@@ -28,6 +28,8 @@ from environment import (
     EnvironmentCheck,
     EnvironmentReport,
     GromacsInstallation,
+    gromacs_environment,
+    gromacs_prefix,
     inspect_environment,
     install_python_packages,
     probe_gromacs,
@@ -378,7 +380,20 @@ class HomePane(Horizontal):
             grid.add_row("", report.gromacs_check.detail)
         grid.add_row("GMXDATA", report.gmxdata or "not set")
         grid.add_row("Settings", report.config_path)
-        self.query_one("#gromacs-current", Static).update(grid)
+        parts: list = [grid]
+        if report.installation:
+            prefix = gromacs_prefix(report.installation.command)
+            clean = gromacs_environment(report.installation.command)
+            if prefix and (clean.get("LD_LIBRARY_PATH") != os.environ.get("LD_LIBRARY_PATH")
+                           or clean.get("GMXDATA") != os.environ.get("GMXDATA")):
+                shell_install = Path(os.environ.get("GMXBIN") or os.environ.get("GMXDATA") or "?")
+                note = Text("\nYour shell has another GROMACS loaded ", style="yellow")
+                note.append(f"({shell_install})", style="yellow")
+                note.append(". The dashboard ignores it when running this gmx. To use this one in your own "
+                            "terminals too, replace the GMXRC line in ~/.bashrc with:\n", style="yellow")
+                note.append(f"source {prefix / 'bin' / 'GMXRC'}", style="bold")
+                parts.append(note)
+        self.query_one("#gromacs-current", Static).update(Group(*parts))
 
     # -------------------------------------------------------------- packages
     def _install(self, checks: list[EnvironmentCheck]) -> None:

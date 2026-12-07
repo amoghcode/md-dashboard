@@ -119,3 +119,21 @@ def test_builder_rejects_archive_with_wrong_checksum(tmp_path):
     assert not ok and gmx is None
     assert "MD5 mismatch" in message
     assert not (tmp_path / "install").exists()
+
+
+@pytest.mark.skipif(not (shutil.which("cmake") and shutil.which("cc") and shutil.which("make")),
+                    reason="needs cmake, a C compiler and make")
+def test_builder_fails_when_installed_gmx_reports_another_version(tmp_path):
+    source = tmp_path / "src" / "gromacs-9999.2"
+    source.mkdir(parents=True)
+    (source / "CMakeLists.txt").write_text(FAKE_CMAKE)
+    (source / "main.c").write_text(FAKE_MAIN)  # prints 9999.1, as if another libgromacs were loaded
+    archive = tmp_path / "gromacs-9999.2.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(source, arcname="gromacs-9999.2")
+    release = gb.Release("9999.2", archive.as_uri(), hashlib.md5(archive.read_bytes()).hexdigest(), "test")
+    plan = gb.BuildPlan(release, "cpu", tmp_path / "install", shutil.which("cc"), shutil.which("cc"),
+                        None, 2, tmp_path / "scratch")
+    ok, message, gmx = gb.GromacsBuilder(plan, lambda line: None, lambda p, f: None).run()
+    assert not ok and gmx is None
+    assert "reports version 9999.1, expected 9999.2" in message
