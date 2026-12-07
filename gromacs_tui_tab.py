@@ -1,0 +1,778 @@
+"""GROMACS-TUI tab: prepare and run a system one step at a time."""
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+from rich import box
+from rich.console import Group
+from rich.table import Table
+from rich.text import Text
+from textual import on, work
+from textual.app import ComposeResult
+from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
+from textual.widgets import (
+    Button, Checkbox, Input, OptionList, ProgressBar, RadioButton, RadioSet, RichLog, Select, Static, TextArea,
+)
+from textual.widgets.option_list import Option
+
+import environment
+import prep_pipeline as pp
+from environment import gromacs_environment, load_settings, save_user_setting
+from home_tab import parse_command
+from ui_common import ConfirmDialog
+
+STATUS_ICON = {
+    "pending": ("○", "dim"), "running": ("▶", "bold yellow"), "done": ("✓", "bold green"),
+    "failed": ("✗", "bold red"), "stopped": ("■", "yellow"), "stale": ("↺", "yellow"),
+    "provided": ("⇢", "cyan"),
+}
+STATUS_WORD = {"stale": "re-run needed", "provided": "provided"}
+CHECK_ICON = {"ok": ("✓", "green"), "warn": ("!", "yellow"), "fail": ("✗", "bold red"), "info": ("•", "cyan")}
+START_LABELS = {"box": "Box (structure needs a box)", "solvate": "Solvate (structure has a box)",
+                "ions": "Ions (already solvated)", "em": "Minimisation (complete system)"}
+PROGRESS_LINE = re.compile(r"^\s*(imb F\s+\d+%\s+)?(pme/F[^s]*)?step \d+")
+
+
+def _duration(seconds: float | None) -> str:
+    from dashboard import format_duration
+    return format_duration(seconds)
+
+
+class GromacsPrepPane(Horizontal):
+    """Box → solvate → ions → minimise → NVT → NPT → production, with checks after each step."""
+
+    DEFAULT_CSS = """
+    GromacsPrepPane { height: 1fr; }
+    #prep-left { width: 2fr; padding-right: 1; }
+    #prep-right { width: 3fr; min-width: 60; padding-left: 1; }
+    .prep-card {
+        height: auto;
+        border: round ansi_blue;
+        border-title-align: center;
+        border-title-color: ansi_blue;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+    .prep-card Input, .prep-card Select { width: 100%; }
+    .field-label { color: $text-muted; margin-top: 1; }
+    .prep-actions { height: auto; margin-top: 1; }
+    .prep-actions Button { margin-right: 1; }
+    .status-line { height: auto; color: $text-muted; margin-top: 1; }
+    .prep-grid {
+        grid-size: 4;
+        grid-columns: 11 1fr 13 1fr;
+        grid-gutter: 0 1;
+        height: auto;
+        margin-top: 1;
+    }
+    .prep-grid > Static { padding-top: 1; color: $text-muted; }
+    #prep-mode { width: 100%; height: auto; }
+    #prep-prepared-fields { height: auto; display: none; }
+    #prep-steps { height: auto; max-height: 12; }
+    #prep-step-info, #prep-checks, #prep-progress-text { height: auto; margin-top: 1; }
+    #prep-mdp-card { display: none; }
+    #prep-mdp { height: 16; }
+    #prep-bar { margin-top: 1; display: none; }
+    #prep-log { height: 18; border: round $primary; margin-top: 1; }
+    """
+
+    def __init__(self) -> None:
+        super().__init__(id="prep-pane")
+        self.project: pp.Project | None = None
+        self.selected = pp.STEP_KEYS[0]
+        self.data_top: Path | None = None
+        self.gmx: tuple[str, ...] = ()
+        self.run_all = False
+        self.log_offset = 0
+        self.log_key = ""
+        self.monitor = None
+        self.monitor_key = ""
+        self.step_signature = ""
+        self.mdp_loaded_for = ""
+        self.mdp_dirty = False
+        self.checking: set[str] = set()
+        self.ff_options: list[tuple[str, str]] = []
+        self.water_options: list[tuple[str, str]] = []
+        self.forcefield_dirs: dict[str, Path] = {}
+
+    # ------------------------------------------------------------------ layout
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="prep-left"):
+            with Vertical(classes="prep-card") as card:
+                card.border_title = "Project"
+                yield Static("Project folder (all inputs, scripts, logs and outputs are kept here)",
+                             classes="field-label")
+                yield Input(placeholder="/path/to/my_protein_md", id="prep-folder")
+                with Horizontal(classes="prep-actions"):
+                    yield Button("Open", id="prep-open", variant="primary")
+                    yield Button("Create project", id="prep-create", variant="success")
+                yield Static("", id="prep-project-status", classes="status-line")
+            with Vertical(classes="prep-card") as card:
+                card.border_title = "Starting point"
+                with RadioSet(id="prep-mode"):
+                    yield RadioButton("Protein structure (PDB → pdb2gmx)", id="prep-mode-pdb", value=True)
+                    yield RadioButton("Prepared system (structure + topology)", id="prep-mode-prepared")
+                yield Static("Structure file (.pdb or .gro)", classes="field-label")
+                yield Input(placeholder="/path/to/protein.pdb", id="prep-structure")
+                with Vertical(id="prep-prepared-fields"):
+                    yield Static("Topology (.top); files it #includes beside it are copied too", classes="field-label")
+                    yield Input(placeholder="/path/to/topol.top", id="prep-topology")
+                    yield Static("Start at", classes="field-label")
+                    yield Select([(label, key) for key, label in START_LABELS.items()], id="prep-start",
+                                 value="box", allow_blank=False)
+                yield Static("Force field", classes="field-label")
+                yield Select([], id="prep-ff", prompt="Looking for force fields…")
+                yield Static("Water model", classes="field-label")
+                yield Select([], id="prep-water", prompt="Choose a force field first")
+                yield Checkbox("Ignore hydrogens in the PDB and rebuild them (-ignh)", value=True, id="prep-ignh")
+            with Vertical(classes="prep-card") as card:
+                card.border_title = "Simulation settings"
+                with Grid(classes="prep-grid"):
+                    yield Static("Box")
+                    yield Select([(b, b) for b in ("dodecahedron", "cubic", "octahedron", "triclinic")],
+                                 value="dodecahedron", allow_blank=False, id="prep-boxtype")
+                    yield Static("Edge (nm)")
+                    yield Input("1.0", id="prep-boxd")
+                    yield Static("Salt")
+                    yield Select([("NaCl", "NaCl"), ("KCl", "KCl")], value="NaCl", allow_blank=False, id="prep-salt")
+                    yield Static("Salt (M)")
+                    yield Input("0.15", id="prep-conc")
+                    yield Static("Temp (K)")
+                    yield Input("300", id="prep-temp")
+                    yield Static("Pressure (bar)")
+                    yield Input("1.0", id="prep-press")
+                    yield Static("NVT (ps)")
+                    yield Input("100", id="prep-nvt")
+                    yield Static("NPT (ps)")
+                    yield Input("100", id="prep-npt")
+                    yield Static("Prod. (ns)")
+                    yield Input("10", id="prep-md")
+                    yield Static("dt (fs)")
+                    yield Input("2", id="prep-dt")
+                    yield Static("Run on")
+                    yield Select([("auto", "auto"), ("GPU", "gpu"), ("CPU", "cpu")],
+                                 value="auto", allow_blank=False, id="prep-device")
+                    yield Static("Water group")
+                    yield Input("SOL", id="prep-solgroup")
+                    yield Static("Max warns")
+                    yield Input("0", id="prep-maxwarn")
+                yield Static("Edge = minimum protein–box distance · Max warns = grompp warnings allowed (keep 0) · "
+                             "Run on auto lets mdrun pick CPU/GPU", classes="status-line")
+                yield Checkbox("Neutralise the net charge with counter-ions", value=True, id="prep-neutral")
+                with Horizontal(classes="prep-actions"):
+                    yield Button("Save settings and rewrite MDP files", id="prep-save", disabled=True)
+                yield Static("", id="prep-settings-status", classes="status-line")
+        with VerticalScroll(id="prep-right"):
+            with Vertical(classes="prep-card") as card:
+                card.border_title = "Steps"
+                yield OptionList(id="prep-steps")
+                with Horizontal(classes="prep-actions"):
+                    yield Button("Run step", id="prep-run", variant="success", disabled=True)
+                    yield Button("Run all remaining", id="prep-run-all", variant="primary", disabled=True)
+                    yield Button("Stop", id="prep-stop", variant="error", disabled=True)
+                    yield Button("Continue from checkpoint", id="prep-continue", disabled=True)
+                yield Static("Create or open a project to begin.", id="prep-step-info")
+                yield Static("", id="prep-progress-text")
+                yield ProgressBar(total=100, id="prep-bar", show_eta=False)
+                yield Static("", id="prep-checks")
+            with Vertical(classes="prep-card", id="prep-mdp-card") as card:
+                card.border_title = "MDP parameters"
+                yield TextArea("", id="prep-mdp", language=None, show_line_numbers=True)
+                with Horizontal(classes="prep-actions"):
+                    yield Button("Save MDP", id="prep-mdp-save")
+                yield Static("", id="prep-mdp-status", classes="status-line")
+            with Vertical(classes="prep-card") as card:
+                card.border_title = "Step log"
+                yield RichLog(id="prep-log", max_lines=3000, wrap=False, markup=False)
+
+    def on_mount(self) -> None:
+        self._render_steps(force=True)
+        last = load_settings().get("last_project_folder")
+        if last:
+            self.query_one("#prep-folder", Input).value = last
+            if (Path(last) / pp.META / "project.json").exists():
+                self._open_project(Path(last), quiet=True)
+        self.load_forcefields()
+        self.set_interval(1.0, self._poll)
+
+    # ------------------------------------------------------------- gmx and FFs
+    def _current_gmx(self) -> tuple[str, ...]:
+        """The GROMACS chosen on the Home tab; until Home has loaded, the saved default."""
+        try:
+            text = self.app.query_one("#gromacs-command", Input).value
+        except Exception:
+            text = ""
+        command = parse_command(text)
+        if command and command != ("gmx",):
+            return command
+        saved = environment.load_settings().get("gromacs_command")
+        if isinstance(saved, list) and saved and all(isinstance(part, str) for part in saved):
+            return tuple(saved)
+        return command or ("gmx",)
+
+    @work(thread=True, exclusive=True, group="prep-ff")
+    def load_forcefields(self) -> None:
+        gmx = self._current_gmx()
+        self.loading_gmx = gmx
+        top = pp.gromacs_data_top(gmx, gromacs_environment(gmx))
+        project_root = self.project.root if self.project else None
+        forcefields = pp.list_forcefields(top, project_root)
+        self.app.call_from_thread(self._apply_forcefields, gmx, top, forcefields)
+
+    def _apply_forcefields(self, gmx, top, forcefields) -> None:
+        self.gmx, self.data_top = gmx, top
+        self.forcefield_dirs = dict(forcefields)
+        select = self.query_one("#prep-ff", Select)
+        if not forcefields:
+            select.set_options([])
+            self.query_one("#prep-project-status", Static).update(
+                Text("No force fields found: check the GROMACS command on the Home tab.", style="red"))
+            return
+        current = self.project.settings.forcefield if self.project else ""
+        options = [(f"{name}{'  (project folder)' if top is None or folder.parent != top else ''}", name)
+                   for name, folder in forcefields]
+        if current and current not in self.forcefield_dirs:
+            options.append((f"{current} (from topology)", current))
+        self.ff_options = options
+        select.set_options(options)
+        select.value = current or ("amber99sb-ildn" if "amber99sb-ildn" in self.forcefield_dirs else forcefields[0][0])
+        self._refresh_info()
+
+    @on(Select.Changed, "#prep-ff")
+    def _ff_changed(self, event: Select.Changed) -> None:
+        if not isinstance(event.value, str):
+            return
+        folder = self.forcefield_dirs.get(event.value)
+        models = pp.water_models(folder) if folder else []
+        select = self.query_one("#prep-water", Select)
+        if models:
+            options = [(f"{name} — {desc}", name) for name, desc, _ in models]
+        else:
+            options = [(name, name) for name in ("tip3p", "spc", "spce", "tip4p", "opc")]
+        self.water_options = options
+        select.set_options(options)
+        wanted = self.project.settings.water if self.project and self.project.settings.forcefield == event.value \
+            else getattr(self, "pending_water", "")
+        recommended = next((name for name, _, rec in models if rec), options[0][1])
+        names = [value for _, value in options]
+        select.value = wanted if wanted in names else recommended
+
+    @on(RadioSet.Changed, "#prep-mode")
+    def _mode_changed(self) -> None:
+        prepared = self.query_one("#prep-mode-prepared", RadioButton).value
+        self.query_one("#prep-prepared-fields").display = prepared
+        self.query_one("#prep-ignh").display = not prepared
+
+    @on(Input.Changed, "#prep-topology")
+    def _topology_changed(self, event: Input.Changed) -> None:
+        path = Path(event.value.strip()).expanduser()
+        if not path.is_file():
+            return
+        forcefield, water = pp.detect_from_topology(path)
+        select = self.query_one("#prep-ff", Select)
+        if forcefield:
+            if forcefield not in [value for _, value in self.ff_options]:
+                self.ff_options = [*self.ff_options, (f"{forcefield} (from topology)", forcefield)]
+                select.set_options(self.ff_options)
+            select.value = forcefield
+        if water:
+            self.pending_water = water
+            if water in [value for _, value in self.water_options]:
+                self.query_one("#prep-water", Select).value = water
+
+    # --------------------------------------------------------------- settings
+    def _number(self, widget_id: str, label: str, cast=float, minimum: float | None = None) -> float:
+        raw = self.query_one(widget_id, Input).value.strip()
+        try:
+            value = cast(raw)
+        except ValueError:
+            raise ValueError(f"{label}: '{raw}' is not a number.") from None
+        if minimum is not None and value < minimum:
+            raise ValueError(f"{label} must be at least {minimum:g}.")
+        return value
+
+    def _form_settings(self, base: pp.Settings | None = None) -> pp.Settings:
+        s = pp.Settings(**vars(base)) if base else pp.Settings()
+        if base is None:
+            s.mode = "prepared" if self.query_one("#prep-mode-prepared", RadioButton).value else "pdb"
+            s.structure = self.query_one("#prep-structure", Input).value.strip()
+            s.topology = self.query_one("#prep-topology", Input).value.strip()
+            s.start_at = str(self.query_one("#prep-start", Select).value)
+        forcefield = self.query_one("#prep-ff", Select).value
+        water = self.query_one("#prep-water", Select).value
+        if not isinstance(forcefield, str) or not forcefield:
+            raise ValueError("Choose a force field.")
+        if not isinstance(water, str) or not water:
+            raise ValueError("Choose a water model.")
+        s.forcefield, s.water, s.family = forcefield, water, pp.forcefield_family(forcefield)
+        s.ignh = self.query_one("#prep-ignh", Checkbox).value
+        s.box_type = str(self.query_one("#prep-boxtype", Select).value)
+        s.box_distance = self._number("#prep-boxd", "Edge distance", minimum=0.5)
+        s.salt = str(self.query_one("#prep-salt", Select).value)
+        s.concentration = self._number("#prep-conc", "Concentration", minimum=0)
+        s.neutralize = self.query_one("#prep-neutral", Checkbox).value
+        s.temperature = self._number("#prep-temp", "Temperature", minimum=1)
+        s.pressure = self._number("#prep-press", "Pressure", minimum=0)
+        s.nvt_ps = self._number("#prep-nvt", "NVT length", minimum=0)
+        s.npt_ps = self._number("#prep-npt", "NPT length", minimum=0)
+        s.md_ns = self._number("#prep-md", "Production length", minimum=0)
+        s.dt_fs = self._number("#prep-dt", "Time step", minimum=0.1)
+        if s.dt_fs > 2.0:
+            raise ValueError("Time steps above 2 fs need hydrogen mass repartitioning; edit the MDP by hand.")
+        s.device = str(self.query_one("#prep-device", Select).value)
+        s.solvent_group = self.query_one("#prep-solgroup", Input).value.strip() or "SOL"
+        s.maxwarn = int(self._number("#prep-maxwarn", "Allowed warnings", cast=int, minimum=0))
+        return s
+
+    def _fill_form(self, s: pp.Settings) -> None:
+        self.query_one("#prep-mode-prepared" if s.mode == "prepared" else "#prep-mode-pdb", RadioButton).value = True
+        self.query_one("#prep-structure", Input).value = s.structure
+        self.query_one("#prep-topology", Input).value = s.topology
+        self.query_one("#prep-start", Select).value = s.start_at if s.start_at in START_LABELS else "box"
+        self.query_one("#prep-ignh", Checkbox).value = s.ignh
+        self.query_one("#prep-boxtype", Select).value = s.box_type
+        self.query_one("#prep-salt", Select).value = s.salt
+        self.query_one("#prep-neutral", Checkbox).value = s.neutralize
+        self.query_one("#prep-device", Select).value = s.device
+        for widget_id, value in (("#prep-boxd", s.box_distance), ("#prep-conc", s.concentration),
+                                 ("#prep-temp", s.temperature), ("#prep-press", s.pressure),
+                                 ("#prep-nvt", s.nvt_ps), ("#prep-npt", s.npt_ps), ("#prep-md", s.md_ns),
+                                 ("#prep-dt", s.dt_fs), ("#prep-maxwarn", s.maxwarn)):
+            self.query_one(widget_id, Input).value = f"{value:g}" if isinstance(value, float) else str(value)
+        self.query_one("#prep-solgroup", Input).value = s.solvent_group
+        for widget_id in ("#prep-mode", "#prep-structure", "#prep-topology", "#prep-start"):
+            self.query_one(widget_id).disabled = True
+
+    # ---------------------------------------------------------------- project
+    def _folder(self) -> Path | None:
+        raw = self.query_one("#prep-folder", Input).value.strip()
+        return Path(raw).expanduser() if raw else None
+
+    def _open_project(self, folder: Path, quiet: bool = False) -> None:
+        project = pp.Project(folder)
+        if not project.exists():
+            self.query_one("#prep-project-status", Static).update(
+                Text("No project in that folder yet. Fill in the starting point and press Create project.",
+                     style="yellow"))
+            return
+        try:
+            project.load()
+        except (OSError, ValueError) as error:
+            self.query_one("#prep-project-status", Static).update(Text(f"Could not open: {error}", style="red"))
+            return
+        self.project = project
+        project.refresh()
+        self._fill_form(project.settings)
+        save_user_setting("last_project_folder", str(project.root))
+        self.query_one("#prep-project-status", Static).update(
+            Text(f"Opened {project.root}", style="green"))
+        self.query_one("#prep-save", Button).disabled = False
+        self.query_one("#prep-create", Button).disabled = True
+        self.selected = project.running_step() or project.next_step() or pp.STEP_KEYS[-1]
+        self.load_forcefields()
+        self._render_steps(force=True)
+        self._select(self.selected)
+        if not quiet:
+            self.app.notify(f"Opened project {project.root.name}")
+
+    def _create_project(self) -> None:
+        folder = self._folder()
+        if not folder:
+            self.app.notify("Enter a project folder first.", severity="warning")
+            return
+        if pp.Project(folder).exists():
+            self._open_project(folder)
+            return
+        try:
+            settings = self._form_settings()
+        except ValueError as error:
+            self.query_one("#prep-project-status", Static).update(Text(str(error), style="red"))
+            return
+        if not settings.structure:
+            self.query_one("#prep-project-status", Static).update(Text("Choose a structure file.", style="red"))
+            return
+
+        def go(ok: bool | None) -> None:
+            if not ok:
+                return
+            project = pp.Project(folder)
+            try:
+                done = project.create(settings)
+            except (OSError, ValueError) as error:
+                self.query_one("#prep-project-status", Static).update(Text(f"Could not create: {error}", style="red"))
+                return
+            self.query_one("#prep-project-status", Static).update(Text("\n".join(done), style="green"))
+            self._open_project(folder, quiet=True)
+
+        non_empty = folder.exists() and any(folder.iterdir())
+        message = (f"Create a project in {folder}?\n\n"
+                   f"Starting point: {'PDB → pdb2gmx' if settings.mode == 'pdb' else 'prepared system, start at ' + START_LABELS[settings.start_at]}\n"
+                   f"Force field {settings.forcefield}, water {settings.water} ({pp.NONBONDED[settings.family][0]}).")
+        if non_empty:
+            message += "\n\nThe folder is not empty; files with the workflow's names will be overwritten."
+        self.app.push_screen(ConfirmDialog(message), go)
+
+    def _save_settings(self) -> None:
+        if not self.project:
+            return
+        try:
+            settings = self._form_settings(self.project.settings)
+        except ValueError as error:
+            self.query_one("#prep-settings-status", Static).update(Text(str(error), style="red"))
+            return
+
+        def go(ok: bool | None) -> None:
+            if not ok or not self.project:
+                return
+            self.project.settings = settings
+            written = self.project.write_mdps(overwrite=True)
+            self.project.save()
+            self.mdp_loaded_for = ""
+            self._select(self.selected)
+            self.query_one("#prep-settings-status", Static).update(
+                Text(f"Saved. {len(written)} MDP files rewritten.", style="green"))
+
+        self.app.push_screen(ConfirmDialog(
+            "Save these settings and rewrite all MDP files from them? Hand edits in the MDP files will be "
+            "replaced. Steps already run keep their results; re-run them to use the new settings."), go)
+
+    # ------------------------------------------------------------------ steps
+    def _status(self, key: str) -> str:
+        return self.project.display_status(key) if self.project else "pending"
+
+    def _render_steps(self, force: bool = False) -> None:
+        statuses = [self._status(k) for k in pp.STEP_KEYS]
+        signature = "|".join(statuses) + f"|{self.project.root if self.project else ''}"
+        if not force and signature == self.step_signature:
+            return
+        self.step_signature = signature
+        option_list = self.query_one("#prep-steps", OptionList)
+        highlighted = option_list.highlighted
+        option_list.clear_options()
+        for index, (step, status) in enumerate(zip(pp.STEPS, statuses), 1):
+            icon, style = STATUS_ICON.get(status, ("?", "white"))
+            label = Text()
+            label.append(f" {icon} ", style=style)
+            label.append(f"{index}. {step.title:<13}", style="bold")
+            label.append(f"{step.tool:<17}", style="dim")
+            label.append(STATUS_WORD.get(status, status), style=style)
+            option_list.add_option(Option(label, id=step.key))
+        option_list.highlighted = highlighted if highlighted is not None else pp.STEP_KEYS.index(self.selected)
+
+    @on(OptionList.OptionHighlighted, "#prep-steps")
+    def _step_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option.id and event.option.id != self.selected:
+            self._select(event.option.id)
+
+    def _select(self, key: str) -> None:
+        if self.mdp_dirty and self.mdp_loaded_for and self.mdp_loaded_for != key:
+            self.app.notify(f"Unsaved changes to mdp/{self.mdp_loaded_for}.mdp were discarded.", severity="warning")
+        self.selected = key
+        step = pp.STEP_BY_KEY[key]
+        mdp_card = self.query_one("#prep-mdp-card")
+        mdp_card.display = bool(step.mdp and self.project)
+        if step.mdp and self.project and self.mdp_loaded_for != step.mdp:
+            path = self.project.mdp_path(step.mdp)
+            text = path.read_text(errors="replace") if path.exists() else ""
+            self.query_one("#prep-mdp", TextArea).load_text(text)
+            self.mdp_loaded_for, self.mdp_dirty = step.mdp, False
+            mdp_card.border_title = f"MDP parameters — mdp/{step.mdp}.mdp"
+            self.query_one("#prep-mdp-status", Static).update("")
+        self.log_key, self.log_offset = "", 0
+        self.query_one("#prep-log", RichLog).clear()
+        self._refresh_info()
+
+    def _refresh_info(self) -> None:
+        key = self.selected
+        step = pp.STEP_BY_KEY[key]
+        info = Text()
+        info.append(f"{pp.STEP_KEYS.index(key) + 1}. {step.title}", style="bold")
+        info.append(f"  ({step.tool})\n", style="dim")
+        info.append(step.summary + "\n")
+        project = self.project
+        if project:
+            record = project.records[key]
+            status = self._status(key)
+            icon, style = STATUS_ICON.get(status, ("?", "white"))
+            info.append(f"\nStatus: {icon} {STATUS_WORD.get(status, status)}", style=style)
+            if record.started:
+                info.append(f"  · started {time.strftime('%H:%M:%S', time.localtime(record.started))}", style="dim")
+            if record.finished and record.started:
+                info.append(f"  · took {_duration(record.finished - record.started)}", style="dim")
+            blocker = project.blocker(key) if status not in ("running",) else None
+            if blocker and status not in ("provided",):
+                info.append(f"\n{blocker}", style="yellow")
+            try:
+                commands = project.commands(key, self.gmx or self._current_gmx(), self.data_top,
+                                            resume=project.can_continue(key))
+                info.append("\n\nCommands (saved to .md-dashboard/run_" + key + ".sh when run):\n", style="dim")
+                for command in commands:
+                    info.append("  " + command.replace('"${GMX[@]}"', "gmx") + "\n", style="cyan")
+            except ValueError as error:
+                info.append(f"\n\n{error}", style="red")
+        self.query_one("#prep-step-info", Static).update(info)
+        self._render_checks()
+        self._update_buttons()
+
+    def _render_checks(self) -> None:
+        widget = self.query_one("#prep-checks", Static)
+        if not self.project:
+            widget.update("")
+            return
+        record = self.project.records[self.selected]
+        if not record.checks:
+            widget.update(Text("Checks appear here when the step finishes.", style="dim")
+                          if record.status in ("pending", "running") else "")
+            return
+        table = Table(box=box.SIMPLE, show_header=False, expand=True, padding=(0, 1))
+        table.add_column(width=2)
+        table.add_column(ratio=1)
+        for check in record.checks:
+            icon, style = CHECK_ICON.get(check["level"], ("•", "white"))
+            table.add_row(Text(icon, style=style), check["message"])
+        plots = sorted((self.project.root / "checks").glob(f"{self.selected}_*.png"))
+        parts: list = [Text("Checks", style="bold"), table]
+        if plots:
+            parts.append(Text("Plots (CSV beside each): " + ", ".join(f"checks/{p.name}" for p in plots), style="dim"))
+        widget.update(Group(*parts))
+
+    def _update_buttons(self) -> None:
+        project, key = self.project, self.selected
+        running = project.running_step() if project else None
+        blocked = project.blocker(key) if project else "no project"
+        self.query_one("#prep-run", Button).disabled = bool(blocked)
+        self.query_one("#prep-run", Button).label = "Re-run step" if project and \
+            project.records[key].status in ("done", "failed", "stopped") else "Run step"
+        self.query_one("#prep-run-all", Button).disabled = not project or bool(running) or project.next_step() is None
+        self.query_one("#prep-stop", Button).disabled = not running
+        self.query_one("#prep-continue", Button).disabled = not (project and not running and project.can_continue(key))
+
+    # -------------------------------------------------------------- run/stop
+    def _launch(self, key: str, resume: bool = False) -> bool:
+        project = self.project
+        if not project:
+            return False
+        step = pp.STEP_BY_KEY[key]
+        if step.mdp and self.mdp_dirty and self.mdp_loaded_for == step.mdp:
+            self._save_mdp()
+        gmx = self._current_gmx()
+        try:
+            project.launch(key, gmx, gromacs_environment(gmx), self.data_top, resume=resume)
+        except (OSError, ValueError) as error:
+            self.app.notify(f"{step.title}: {error}", severity="error")
+            self.run_all = False
+            return False
+        self.monitor, self.monitor_key = None, ""
+        if self.selected != key:
+            self.query_one("#prep-steps", OptionList).highlighted = pp.STEP_KEYS.index(key)
+        self._select(key)
+        self._render_steps()
+        return True
+
+    def _run_selected(self) -> None:
+        project, key = self.project, self.selected
+        if not project:
+            return
+        if project.records[key].status in ("done", "failed", "stopped"):
+            later = [pp.STEP_BY_KEY[k].title for k in pp.STEP_KEYS[pp.STEP_KEYS.index(key) + 1:]
+                     if project.records[k].status == "done"]
+            message = f"Run {pp.STEP_BY_KEY[key].title} again? Its outputs are overwritten."
+            if later:
+                message += f"\n\nLater steps that already ran ({', '.join(later)}) will need re-running."
+            self.app.push_screen(ConfirmDialog(message), lambda ok: ok and self._launch(key))
+        else:
+            self._launch(key)
+
+    def _run_all(self) -> None:
+        if not self.project or not self.project.next_step():
+            return
+        remaining = [pp.STEP_BY_KEY[k].title for k in pp.STEP_KEYS
+                     if self.project.display_status(k) not in ("done", "provided")]
+
+        def go(ok: bool | None) -> None:
+            if ok and self.project and (key := self.project.next_step()):
+                self.run_all = True
+                self._launch(key)
+
+        self.app.push_screen(ConfirmDialog(
+            "Run these steps one after another: " + " → ".join(remaining) + ".\n\n"
+            "The chain stops if a step fails or one of its checks fails. Runs continue if you close the "
+            "dashboard; reopen the project to follow them."), go)
+
+    def _stop(self) -> None:
+        if not self.project or not (key := self.project.running_step()):
+            return
+
+        def go(ok: bool | None) -> None:
+            if ok and self.project:
+                self.run_all = False
+                self.project.stop(key)
+                self.query_one("#prep-progress-text", Static).update("Stopping… mdrun writes a checkpoint first.")
+
+        step = pp.STEP_BY_KEY[key]
+        extra = " mdrun writes a checkpoint, so you can continue later." if step.mdrun else ""
+        self.app.push_screen(ConfirmDialog(f"Stop {step.title}?{extra}"), go)
+
+    def _save_mdp(self) -> None:
+        if not self.project or not self.mdp_loaded_for:
+            return
+        path = self.project.mdp_path(self.mdp_loaded_for)
+        path.write_text(self.query_one("#prep-mdp", TextArea).text)
+        self.mdp_dirty = False
+        self.query_one("#prep-mdp-status", Static).update(Text(f"Saved {path.relative_to(self.project.root)}",
+                                                                style="green"))
+        self._refresh_info()
+
+    @on(TextArea.Changed, "#prep-mdp")
+    def _mdp_changed(self) -> None:
+        if self.mdp_loaded_for:
+            path = self.project.mdp_path(self.mdp_loaded_for) if self.project else None
+            on_disk = path.read_text(errors="replace") if path and path.exists() else ""
+            self.mdp_dirty = self.query_one("#prep-mdp", TextArea).text != on_disk
+            self.query_one("#prep-mdp-status", Static).update(
+                Text("Unsaved changes (saved automatically when you run the step).", style="yellow")
+                if self.mdp_dirty else "")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        handlers = {
+            "prep-open": lambda: self._folder() and self._open_project(self._folder()),
+            "prep-create": self._create_project,
+            "prep-save": self._save_settings,
+            "prep-run": self._run_selected,
+            "prep-run-all": self._run_all,
+            "prep-stop": self._stop,
+            "prep-continue": lambda: self._launch(self.selected, resume=True),
+            "prep-mdp-save": self._save_mdp,
+        }
+        handler = handlers.get(event.button.id or "")
+        if handler:
+            event.stop()
+            handler()
+
+    # ----------------------------------------------------------------- polling
+    def _poll(self) -> None:
+        gmx = self._current_gmx()
+        if gmx != self.gmx and gmx != getattr(self, "loading_gmx", None):
+            self.load_forcefields()  # the GROMACS chosen on Home changed
+        project = self.project
+        if not project:
+            return
+        for key in project.refresh():
+            self._on_finished(key)
+        self._render_steps()
+        self._tail_log()
+        self._update_progress()
+        if project.running_step():
+            self._update_buttons()
+
+    def _on_finished(self, key: str) -> None:
+        record = self.project.records[key]
+        title = pp.STEP_BY_KEY[key].title
+        if record.status == "done":
+            self.checking.add(key)
+            self._check_worker(key)
+        else:
+            self.run_all = False
+            self.app.notify(f"{title} {record.status} (exit {record.exit_code}). See the step log.",
+                            severity="error" if record.status == "failed" else "warning")
+            if key == self.selected:
+                self._refresh_info()
+
+    @work(thread=True, group="prep-check")
+    def _check_worker(self, key: str) -> None:
+        try:
+            checks, metrics = pp.check_step(self.project, key)
+        except Exception as error:  # a broken output file should not crash the tab
+            checks, metrics = [pp.Check("warn", f"Could not read outputs: {error}")], {}
+        self.app.call_from_thread(self._apply_checks, key, checks, metrics)
+
+    def _apply_checks(self, key: str, checks: list[pp.Check], metrics: dict) -> None:
+        self.checking.discard(key)
+        if not self.project:
+            return
+        record = self.project.records[key]
+        record.checks = [{"level": c.level, "message": c.message} for c in checks]
+        record.metrics = metrics
+        self.project.save()
+        failed = any(c.level == "fail" for c in checks)
+        title = pp.STEP_BY_KEY[key].title
+        self.app.notify(f"{title} finished" + (" — a check failed." if failed else "."),
+                        severity="error" if failed else "information")
+        if key == self.selected:
+            self._refresh_info()
+        if self.run_all:
+            next_key = self.project.next_step()
+            if failed or not next_key:
+                self.run_all = False
+            else:
+                self._launch(next_key)
+
+    def _tail_log(self) -> None:
+        if not self.project:
+            return
+        path = self.project.log_file(self.selected)
+        if self.log_key != self.selected:
+            self.log_key, self.log_offset = self.selected, 0
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
+        if size < self.log_offset:
+            self.log_offset = 0
+            self.query_one("#prep-log", RichLog).clear()
+        if size == self.log_offset:
+            return
+        start = max(self.log_offset, size - 400_000) if self.log_offset == 0 else self.log_offset
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            chunk = handle.read(size - start).decode(errors="replace")
+        self.log_offset = size
+        lines = [line for line in re.split(r"[\r\n]", chunk) if line.strip() and not PROGRESS_LINE.match(line)]
+        if lines:
+            self.query_one("#prep-log", RichLog).write("\n".join(lines))
+
+    def _update_progress(self) -> None:
+        project = self.project
+        text_widget = self.query_one("#prep-progress-text", Static)
+        bar = self.query_one("#prep-bar", ProgressBar)
+        key = project.running_step() if project else None
+        if not key or key != self.selected:
+            if key and key != self.selected:
+                text_widget.update(Text(f"▶ {pp.STEP_BY_KEY[key].title} is running.", style="yellow"))
+            elif self.selected in self.checking:
+                text_widget.update(Text("Reading outputs and checking the results…", style="dim"))
+            else:
+                text_widget.update("")
+            bar.display = False
+            return
+        step = pp.STEP_BY_KEY[key]
+        record = project.records[key]
+        elapsed = time.time() - (record.started or time.time())
+        if not step.mdrun or key == "em":
+            text_widget.update(Text(f"▶ Running · {_duration(elapsed)}", style="yellow"))
+            bar.display = False
+            return
+        if self.monitor_key != key:
+            from monitor import SimulationMonitor
+            self.monitor = SimulationMonitor(project.root / f"{key}.log", project.mdp_path(step.mdp))
+            self.monitor_key = key
+        snapshot = self.monitor.snapshot()
+        state = snapshot.state
+        line = Text(f"▶ {step.title} · ", style="bold yellow")
+        if state.current_step is not None and state.total_steps:
+            line.append(f"step {state.current_step:,} / {state.total_steps:,}")
+            if state.simulated_time_ns is not None:
+                line.append(f" · {state.simulated_time_ns:.3f} ns")
+            if snapshot.speed_ns_day:
+                line.append(f" · {snapshot.speed_ns_day:.1f} ns/day")
+            line.append(f" · {_duration(snapshot.eta_seconds)} left", style="dim")
+            if state.temperature_k:
+                line.append(f" · {state.temperature_k:.1f} K", style="dim")
+            bar.update(total=100, progress=state.progress_percent or 0)
+        else:
+            line.append(f"preparing ({_duration(elapsed)})")
+            bar.update(total=None)
+        bar.display = True
+        text_widget.update(line)

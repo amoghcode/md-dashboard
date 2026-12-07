@@ -433,6 +433,16 @@ def save_gromacs_command(command: Sequence[str], version: str | None) -> Path:
     return path
 
 
+def save_user_setting(key: str, value: Any) -> Path:
+    """Store one dashboard preference (e.g. the last project folder) in the settings file."""
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = load_settings()
+    data[key] = value
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def _requirement_specs() -> dict[str, str]:
     """Map each normalised requirement name to its full pip specifier line."""
     requirements = Path(__file__).with_name("requirements.txt")

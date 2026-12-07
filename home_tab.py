@@ -39,7 +39,8 @@ from ui_common import ConfirmDialog, status_text
 
 TAB_GUIDE = (
     ("Home", "Set up this machine: Python packages, download and build GROMACS (CPU or GPU).", "ready"),
-    ("GROMACS-TUI", "Prepare a system step by step: box, solvate, ions, minimise, equilibrate, production.", "planned"),
+    ("GROMACS-TUI", "Prepare and run a system step by step: topology, box, solvate, ions, minimise, NVT, NPT, "
+                    "production, with checks after each step.", "ready"),
     ("Run", "Run systems prepared in GROMACS-TUI or ready-made CHARMM-GUI folders.", "planned"),
     ("Monitor", "Live dashboard for running simulations (one log today; several jobs planned).", "partial"),
     ("Analysis", "Structural and thermodynamic analysis, one step at a time or automated.", "partial"),

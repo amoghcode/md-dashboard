@@ -13,6 +13,7 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Footer, Header, Input, Static, TabbedContent, TabPane
 
+from gromacs_tui_tab import GromacsPrepPane
 from home_tab import HomePane
 from ui_common import render_checks
 
@@ -48,20 +49,6 @@ def build_environment_view(report: EnvironmentReport) -> Group:
         sections.append(render_checks(report.optional_packages, "Optional analysis packages"))
     return Group(*sections)
 
-
-PLANNED_GROMACS_TUI = """\
-[b]GROMACS-TUI[/b] — prepare a system by hand, one step at a time  [dim](coming next)[/dim]
-
-  1. Structure and force field     pdb2gmx
-  2. Simulation box                editconf
-  3. Solvate                       solvate
-  4. Add ions and neutralise       grompp + genion
-  5. Energy minimisation           grompp + mdrun
-  6. Equilibration                 NVT, then NPT
-  7. Production run                grompp + mdrun
-
-Each step will show its command and inputs, run it, and check its output before the next step unlocks.
-"""
 
 PLANNED_RUN = """\
 [b]Run[/b] — run a prepared system  [dim](coming next)[/dim]
@@ -138,8 +125,7 @@ class MDPipelineApp(App[None]):
             with TabPane("Home", id="home"):
                 yield HomePane()
             with TabPane("GROMACS-TUI", id="gromacs-tui"):
-                with VerticalScroll():
-                    yield Static(PLANNED_GROMACS_TUI, classes="planned")
+                yield GromacsPrepPane()
             with TabPane("Run", id="run"):
                 with VerticalScroll():
                     yield Static(PLANNED_RUN, classes="planned")

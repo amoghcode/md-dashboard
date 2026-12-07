@@ -6,7 +6,7 @@ GROMACS molecular-dynamics simulations. It has five tabs:
 | Tab | Purpose | State |
 | --- | --- | --- |
 | Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, and download + build of any official GROMACS release for CPU or NVIDIA GPU | available |
-| GROMACS-TUI | Prepare a system by hand: box, solvate, ions, minimise, equilibrate, production | planned |
+| GROMACS-TUI | Prepare and run a system step by step: topology, box, solvate, ions, minimise, NVT, NPT, production, with checks after each step | available |
 | Run | Run systems from GROMACS-TUI or ready-made CHARMM-GUI folders | planned (prepared-system runner available) |
 | Monitor | Live dashboard for running simulations | single log |
 | Analysis | Structural and thermodynamic analysis, step by step or automated | RMSD, RMSF, RoG |
@@ -32,6 +32,42 @@ GROMACS molecular-dynamics simulations. It has five tabs:
     progress bar and time estimate; the build can be cancelled. The full log is kept in
     `<install folder>/md-dashboard-build.log` and the temporary build folder is removed on success.
   - Building requires Linux; on Windows run the dashboard inside WSL (Ubuntu).
+
+## GROMACS-TUI tab
+
+A project is one folder. Steps use the file names of the standard GROMACS protein-in-water
+workflow and run in order:
+
+| Step | Tool | Reads → writes | Check after the step |
+| --- | --- | --- | --- |
+| 1 Topology | pdb2gmx | input.pdb → processed.gro, topol.top, posre.itp | atoms, total charge |
+| 2 Box | editconf | processed.gro → newbox.gro | box vectors, volume |
+| 3 Solvate | solvate | newbox.gro → solv.gro | waters added |
+| 4 Ions | grompp + genion | solv.gro → solv_ions.gro | ions added, net charge 0 |
+| 5 Minimisation | grompp + mdrun | solv_ions.gro → em.gro | Fmax < emtol, Epot < 0 |
+| 6 NVT | grompp + mdrun | em.gro → nvt.gro/.cpt | temperature vs target |
+| 7 NPT | grompp + mdrun | nvt.gro/.cpt → npt.gro/.cpt | temperature, pressure, density |
+| 8 Production | grompp + mdrun | npt.gro/.cpt → md.xtc/.edr/.log | temperature, pressure, ns/day |
+
+- **Starting points**: a protein PDB (runs pdb2gmx with the chosen force field and water model), or a
+  prepared system — structure + `.top` — entering at Box, Solvate, Ions or Minimisation. Files the
+  topology `#include`s beside it (e.g. `toppar/*.itp`, `posre*.itp`, local `.ff` folders) are copied.
+- **Force fields and water models** are listed from the selected GROMACS installation and from `.ff`
+  folders in the project; water models come from each force field's `watermodels.dat`.
+- **MDP files** (`mdp/ions|em|nvt|npt|md.mdp`) are generated with the nonbonded settings of the force-field
+  family (CHARMM: 1.2 nm, force-switch, no dispersion correction; AMBER/OPLS: 1.0 nm with `DispCorr
+  EnerPres`), V-rescale thermostat, C-rescale barostat, h-bond constraints, position restraints during
+  NVT/NPT, and a recorded velocity seed. They can be edited in the tab before a step runs.
+- **Ion names** for `genion` are read from the force field (`NA`/`CL`, `SOD`/`CLA`, `K`/`POT` …). The
+  `grompp` that prepares `genion` uses cut-off electrostatics because the system is not neutral yet.
+- **Running**: each step is written to `.md-dashboard/run_<step>.sh` and started detached, so the exact
+  commands are kept with the data and long runs continue if the dashboard is closed (reopen the project
+  to follow them). **Stop** sends SIGTERM so mdrun writes a checkpoint; **Continue from checkpoint**
+  resumes. **Run all remaining** chains steps and stops at a failure or a failed check. Re-running a step
+  marks later steps as needing a re-run. grompp warnings are not allowed unless you raise *Max warns*.
+- **Checks** are saved in `.md-dashboard/project.json`; energy series are saved under `checks/` as
+  `.xvg`, `.csv` and `.png`. Thresholds marked *rule of thumb* (temperature within 5 K of target,
+  density 950–1100 kg/m³) are sanity flags, not pass/fail criteria from the GROMACS documentation.
 
 ## Install and run
 
@@ -161,6 +197,8 @@ tui.py         Textual app shell and tabs (Monitor, Analysis, placeholders)
 home_tab.py    Home tab: overview, packages, GROMACS detection and build UI
 gromacs_build.py  Release lookup, prerequisite checks, and the GROMACS builder
 ui_common.py   Shared dialog and table helpers
+prep_pipeline.py  GROMACS-TUI steps: settings, MDP generation, scripts, detached runs, checks
+gromacs_tui_tab.py  GROMACS-TUI tab UI
 monitor.py     Repeated observations and live metric coordination
 parser.py      MDP, progress, energy, warning, and status parsing
 metrics.py     Speed and ETA calculations
@@ -175,7 +213,9 @@ tests/         Parser and calculation tests
   `gmx` path is saved in the dashboard settings.
 - The older plan-based installer in `environment.py` (`gromacs_install_plan`,
   `install_gromacs`) is no longer used by the TUI and is kept for its tests.
-- It monitors existing GROMACS logs; it does not prepare or launch simulations.
+- GROMACS-TUI targets solvated systems built with standard GROMACS tools; membranes,
+  ligand parameterisation and enhanced sampling need a prepared system (enter at a later step).
+- Time steps above 2 fs (hydrogen mass repartitioning) must be set by editing the MDP.
 - Temperature and pressure are parsed from log text.
 - A static partial log cannot reveal speed. Live speed requires observing it
   grow.
