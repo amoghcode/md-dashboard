@@ -50,18 +50,6 @@ def build_environment_view(report: EnvironmentReport) -> Group:
     return Group(*sections)
 
 
-PLANNED_RUN = """\
-[b]Run[/b] — run a prepared system  [dim](coming next)[/dim]
-
-Choose an input and an output folder. The tool will detect what the input is:
-  • a system prepared in GROMACS-TUI, or
-  • a ready-made CHARMM-GUI GROMACS folder (step*.mdp, topol.top, index.ndx …)
-and run minimisation → equilibration → production on CPU or GPU.
-
-Until then, the existing prepared-system runner is available below.
-"""
-
-
 class MDPipelineApp(App[None]):
     """Textual front-end for the MD workflow."""
 
@@ -79,7 +67,7 @@ class MDPipelineApp(App[None]):
     TabPane > VerticalScroll {
         height: 1fr;
     }
-    #monitor-actions, #run-actions {
+    #monitor-actions {
         height: auto;
         margin: 1 0;
     }
@@ -126,11 +114,6 @@ class MDPipelineApp(App[None]):
                 yield HomePane()
             with TabPane("GROMACS-TUI", id="gromacs-tui"):
                 yield GromacsPrepPane()
-            with TabPane("Run", id="run"):
-                with VerticalScroll():
-                    yield Static(PLANNED_RUN, classes="planned")
-                    with Horizontal(id="run-actions"):
-                        yield Button("Run prepared simulation", id="run-simulation", variant="primary")
             with TabPane("Monitor", id="monitor"):
                 with VerticalScroll():
                     yield Static("Watch an existing GROMACS log.")
@@ -170,10 +153,9 @@ class MDPipelineApp(App[None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
-        if button_id in {"analysis-rmsd", "analysis-rmsf", "analysis-rog", "run-simulation"}:
+        if button_id in {"analysis-rmsd", "analysis-rmsf", "analysis-rog"}:
             from workflow_ui import WorkflowScreen
-            mode = {"analysis-rmsd": "RMSD", "analysis-rmsf": "RMSF", "analysis-rog": "RoG",
-                    "run-simulation": "Simulation"}[button_id]
+            mode = {"analysis-rmsd": "RMSD", "analysis-rmsf": "RMSF", "analysis-rog": "RoG"}[button_id]
             self.push_screen(WorkflowScreen(mode, self.gromacs_command_text()))
         elif button_id == "analysis-structural":
             self.query_one("#analysis-structural-view", Vertical).display = True

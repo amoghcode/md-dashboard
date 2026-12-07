@@ -39,6 +39,7 @@ class Step:
     summary: str
     mdp: str | None = None       # MDP file used (in mdp/)
     mdrun: bool = False          # long-running; has a progress view and checkpoint
+    kind: str = ""               # em | equil | prod for mdrun steps
 
 
 STEPS: tuple[Step, ...] = (
@@ -51,13 +52,17 @@ STEPS: tuple[Step, ...] = (
          "Replace water molecules with ions to neutralise the system and reach the salt concentration.",
          mdp="ions"),
     Step("em", "Minimisation", "grompp + mdrun",
-         "Steepest-descent energy minimisation to remove clashes before dynamics.", mdp="em", mdrun=True),
+         "Steepest-descent energy minimisation to remove clashes before dynamics.", mdp="em", mdrun=True,
+         kind="em"),
     Step("nvt", "NVT", "grompp + mdrun",
-         "Equilibrate temperature at constant volume with heavy atoms position-restrained.", mdp="nvt", mdrun=True),
+         "Equilibrate temperature at constant volume with heavy atoms position-restrained.", mdp="nvt", mdrun=True,
+         kind="equil"),
     Step("npt", "NPT", "grompp + mdrun",
-         "Equilibrate pressure and density at constant pressure, still position-restrained.", mdp="npt", mdrun=True),
+         "Equilibrate pressure and density at constant pressure, still position-restrained.", mdp="npt", mdrun=True,
+         kind="equil"),
     Step("md", "Production", "grompp + mdrun",
-         "Unrestrained production run; this is the trajectory you analyse.", mdp="md", mdrun=True),
+         "Unrestrained production run; this is the trajectory you analyse.", mdp="md", mdrun=True,
+         kind="prod"),
 )
 STEP_KEYS = tuple(step.key for step in STEPS)
 STEP_BY_KEY = {step.key: step for step in STEPS}
@@ -72,7 +77,7 @@ START_STEPS = ("box", "solvate", "ions", "em")  # where a prepared system may en
 
 @dataclass
 class Settings:
-    mode: str = "pdb"                 # "pdb" (run pdb2gmx) or "prepared" (structure + topology)
+    mode: str = "pdb"                 # pdb (run pdb2gmx) | prepared (structure + topology) | readymade
     structure: str = ""
     topology: str = ""
     start_at: str = "box"
@@ -95,6 +100,11 @@ class Settings:
     device: str = "auto"              # auto | cpu | gpu
     maxwarn: int = 0
     seed: int = field(default_factory=lambda: random.randint(1, 2**31 - 1))
+    # Ready-made systems (CHARMM-GUI or the md-dashboard layout): run their own MDPs in order.
+    source: str = ""                  # folder the system was copied from
+    layout: str = ""                  # CHARMM-GUI | md-dashboard
+    index: str = ""                   # index file in the project, passed to grompp -n
+    stages: list = field(default_factory=list)   # dicts: key title kind tool summary coords ref cpt
 
     @classmethod
     def from_dict(cls, data: dict) -> "Settings":
@@ -330,6 +340,220 @@ def topology_molecules(top_file: Path) -> list[tuple[str, int]]:
     return molecules
 
 
+# ------------------------------------------------------------------ ready-made systems
+
+MD_DASHBOARD_LAYOUT = ("box_mixed.gro", "system.top", "em.mdp", "npt_eq.mdp", "npt_prod.mdp")
+RESTRAINT_LABELS = {"BB": "backbone", "SC": "side chains", "LIPID": "lipids", "CARB": "carbohydrates",
+                    "LIG": "ligand"}
+
+
+def mdp_values(path: Path) -> dict[str, str]:
+    """MDP options with keys lower-cased and '_' written as '-' (GROMACS treats them alike)."""
+    values: dict[str, str] = {}
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return values
+    for line in lines:
+        line = line.split(";")[0]
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip().lower().replace("_", "-")] = value.strip()
+    return values
+
+
+def _first_number(text: str | None) -> float | None:
+    try:
+        return float(text.split()[0]) if text else None
+    except (ValueError, IndexError):
+        return None
+
+
+def _length(ps: float) -> str:
+    return f"{ps / 1000:g} ns" if ps >= 1000 else f"{ps:g} ps"
+
+
+def describe_stage(kind: str, values: dict[str, str]) -> tuple[str, str]:
+    """(short label for the step list, one-line summary) from a stage's MDP."""
+    nsteps = int(_first_number(values.get("nsteps")) or 0)
+    if kind == "em":
+        emtol = values.get("emtol", "10")
+        return (f"{values.get('integrator', 'steep')}, ≤{nsteps:,} steps",
+                f"Energy minimisation ({values.get('integrator', 'steep')}) for up to {nsteps:,} steps, "
+                f"until Fmax < {emtol} kJ/mol/nm.")
+    dt = _first_number(values.get("dt")) or 0.001
+    pcoupl = values.get("pcoupl", "no").lower()
+    ensemble = "NVT" if pcoupl in ("no", "") else "NPT"
+    temperature = _first_number(values.get("ref-t"))
+    summary = f"{ensemble}, {_length(nsteps * dt)} ({nsteps:,} steps of {dt * 1000:g} fs)"
+    if temperature:
+        summary += f" at {temperature:g} K"
+    if ensemble == "NPT":
+        summary += f", {values.get('pcoupl')} {values.get('pcoupltype', 'isotropic')}"
+    define = values.get("define", "")
+    if "POSRES" in define:
+        forces = dict(re.findall(r"-DPOSRES_FC_(\w+)=([\d.]+)", define))
+        parts = [f"{RESTRAINT_LABELS.get(name, name.lower())} {float(value):g}"
+                 for name, value in forces.items() if float(value) > 0]
+        dihedral = re.search(r"-DDIHRES_FC=([\d.]+)", define)
+        if dihedral and float(dihedral.group(1)) > 0:
+            parts.append(f"dihedrals {float(dihedral.group(1)):g}")
+        summary += ("; restraints: " + ", ".join(parts) + " kJ/mol/nm²") if parts else "; position restraints"
+    elif kind == "prod":
+        summary += "; unrestrained"
+    if values.get("gen-vel", "no").lower() == "yes":
+        summary += "; new velocities"
+    return f"{ensemble} · {_length(nsteps * dt)}", summary + "."
+
+
+def forcefield_of_topology(topology: Path) -> tuple[str, str]:
+    """(description, family) of the force field a topology uses."""
+    name, _ = detect_from_topology(topology)
+    if name:
+        return name, forcefield_family(name)
+    # CHARMM-GUI writes its own toppar/forcefield.itp; its [ defaults ] 1-4 scaling tells the family.
+    for include in topology_includes(topology):
+        candidate = topology.parent / include
+        if Path(include).name != "forcefield.itp" or not candidate.is_file():
+            continue
+        text = candidate.read_text(errors="replace")
+        match = re.search(r"\[\s*defaults\s*\][^\[]*?^\s*\d+\s+\d+\s+\w+\s+([\d.]+)\s+([\d.]+)", text,
+                          re.MULTILINE)
+        fudge = (round(float(match.group(1)), 3), round(float(match.group(2)), 3)) if match else None
+        named = sorted({m.lower() for m in re.findall(r"\bff\d\d\w*|\blipid\d\d|\bgaff2?\b|charmm36m?|cgenff",
+                                                      text, re.IGNORECASE)})
+        extra = f" ({', '.join(named)})" if named else ""
+        if fudge == (1.0, 1.0):
+            return f"CHARMM{extra or ' (CHARMM-GUI toppar)'}", "charmm"
+        if fudge == (0.5, 0.833):
+            return f"Amber{extra or ' (CHARMM-GUI toppar)'}", "amber"
+        if fudge == (0.5, 0.5):
+            return f"OPLS-AA{extra}", "opls"
+        return f"unrecognised force field (fudgeLJ/QQ {fudge})", "generic"
+    return "unknown force field", "generic"
+
+
+_DESCRIBED: dict[tuple[str, float], tuple[str, str]] = {}
+
+
+def steps_from_stages(stages: list[dict], mdp_dir: Path | None = None) -> tuple[Step, ...]:
+    """Steps for a ready-made system. Labels are re-read from the project's MDP files (cached by
+    modification time), so the list follows edits made in the MDP editor."""
+    steps = []
+    for d in stages:
+        tool, summary = d.get("tool", "grompp + mdrun"), d.get("summary", "")
+        path = mdp_dir / f"{d['key']}.mdp" if mdp_dir else None
+        try:
+            stamp = (str(path), path.stat().st_mtime) if path else None
+        except OSError:
+            stamp = None
+        if stamp:
+            if stamp not in _DESCRIBED:
+                _DESCRIBED[stamp] = describe_stage(d["kind"], mdp_values(path))
+            tool, summary = _DESCRIBED[stamp]
+        steps.append(Step(d["key"], d["title"], tool, summary, mdp=d["key"], mdrun=True, kind=d["kind"]))
+    return tuple(steps)
+
+
+@dataclass
+class ReadyMade:
+    layout: str
+    folder: Path
+    structure: Path
+    topology: Path
+    index: Path | None
+    stages: list[dict]
+    forcefield: str
+    family: str
+    atoms: int | None
+    notes: list[str]
+
+
+def _stage_order(stem: str) -> tuple[int, int]:
+    match = re.match(r"step(\d+)(?:\.(\d+))?", stem)
+    return (int(match.group(1)), int(match.group(2) or -1)) if match else (10**6, 0)
+
+
+def _stage_kind(stem: str, values: dict[str, str]) -> str:
+    lowered = stem.lower()
+    if "minimi" in lowered or values.get("integrator", "md").lower() in ("steep", "cg", "l-bfgs"):
+        return "em"
+    if "prod" in lowered:
+        return "prod"
+    return "equil"
+
+
+def _build_stages(base: Path, stems: list[str], init: str, titles: dict[str, str] | None = None) -> list[dict]:
+    stages: list[dict] = []
+    equil_count = 0
+    for stem in stems:
+        values = mdp_values(base / f"{stem}.mdp")
+        kind = _stage_kind(stem, values)
+        previous = stages[-1] if stages else None
+        tool, summary = describe_stage(kind, values)
+        if titles and stem in titles:
+            title = titles[stem]
+        elif kind == "em":
+            title = "Minimisation"
+        elif kind == "prod":
+            title = "Production"
+        else:
+            equil_count += 1
+            number = re.match(r"step(\d+\.\d+)", stem)
+            title = f"Equilibration {number.group(1) if number else equil_count}"
+        stages.append({
+            "key": stem, "title": title, "kind": kind, "tool": tool, "summary": summary,
+            "coords": f"{previous['key']}.gro" if previous else init,
+            "ref": init if "POSRES" in values.get("define", "") else "",
+            "cpt": f"{previous['key']}.cpt" if previous and previous["kind"] != "em" else "",
+        })
+    return stages
+
+
+def detect_ready_made(folder: Path) -> ReadyMade:
+    """Recognise a CHARMM-GUI GROMACS folder or the md-dashboard prepared layout."""
+    folder = folder.expanduser()
+    if not folder.is_dir():
+        raise ValueError(f"Not a folder: {folder}")
+    for base in (folder / "gromacs", folder):
+        inputs = sorted(base.glob("step*_input.gro"), key=lambda p: _stage_order(p.stem))
+        mdps = sorted((p.stem for p in base.glob("step*.mdp")), key=_stage_order)
+        if not ((base / "topol.top").is_file() and inputs and mdps):
+            continue
+        notes = []
+        readme = base / "README"
+        readme_text = readme.read_text(errors="replace") if readme.is_file() else ""
+        init_match = re.search(r"^\s*set\s+init\s*=\s*(\S+)", readme_text, re.MULTILINE)
+        init = f"{init_match.group(1)}.gro" if init_match and (base / f"{init_match.group(1)}.gro").is_file()             else inputs[-1].name
+        version = re.search(r"CHARMM-GUI[^\n]*?\bv(\d[\w.]*)", readme_text)
+        if version:
+            notes.append(f"CHARMM-GUI v{version.group(1)}")
+        rest = re.search(r"^\s*set\s+rest_prefix\s*=\s*(\S+)", readme_text, re.MULTILINE)
+        if rest and f"{rest.group(1)}.gro" != init:
+            notes.append(f"README restrains to {rest.group(1)}.gro; using {init} (usually the same file).")
+        if not (base / "index.ndx").is_file():
+            notes.append("No index.ndx: MDP groups other than System will fail in grompp.")
+        stages = _build_stages(base, mdps, init)
+        forcefield, family = forcefield_of_topology(base / "topol.top")
+        atoms, _ = _gro_atoms_and_box(base / init)
+        return ReadyMade("CHARMM-GUI", base, base / init, base / "topol.top",
+                         base / "index.ndx" if (base / "index.ndx").is_file() else None,
+                         stages, forcefield, family, atoms, notes)
+    if all((folder / name).is_file() for name in MD_DASHBOARD_LAYOUT):
+        stages = _build_stages(folder, ["em", "npt_eq", "npt_prod"], "box_mixed.gro",
+                               {"em": "Minimisation", "npt_eq": "NPT equilibration", "npt_prod": "Production"})
+        forcefield, family = forcefield_of_topology(folder / "system.top")
+        atoms, _ = _gro_atoms_and_box(folder / "box_mixed.gro")
+        index = folder / "index.ndx"
+        return ReadyMade("md-dashboard", folder, folder / "box_mixed.gro", folder / "system.top",
+                         index if index.is_file() else None, stages, forcefield, family, atoms, [])
+    found = sorted(p.name for p in folder.iterdir() if p.suffix in (".gro", ".top", ".mdp"))[:12]
+    raise ValueError(
+        "Not a recognised ready-made system. Expected a CHARMM-GUI download (the folder or its gromacs/ "
+        "subfolder: step*_input.gro, topol.top, step*.mdp) or box_mixed.gro + system.top + em.mdp, "
+        "npt_eq.mdp, npt_prod.mdp. Found: " + (", ".join(found) or "no .gro/.top/.mdp files") + ".")
+
+
 # ------------------------------------------------------------------------- project
 
 @dataclass
@@ -353,7 +577,26 @@ class Project:
         self.root = root.expanduser().resolve()
         self.meta = self.root / META
         self.settings = Settings()
-        self.records: dict[str, StepRecord] = {key: StepRecord() for key in STEP_KEYS}
+        self.records: dict[str, StepRecord] = {}
+        self._reset_records()
+
+    # -- steps (fixed for pdb/prepared, read from the system's MDPs for ready-made)
+    @property
+    def steps(self) -> tuple[Step, ...]:
+        if self.settings.mode != "readymade":
+            return STEPS
+        return steps_from_stages(self.settings.stages, self.root / "mdp")
+
+    @property
+    def step_keys(self) -> tuple[str, ...]:
+        return tuple(step.key for step in self.steps)
+
+    @property
+    def step_by_key(self) -> dict[str, Step]:
+        return {step.key: step for step in self.steps}
+
+    def _reset_records(self) -> None:
+        self.records = {key: StepRecord() for key in self.step_keys}
 
     # -- persistence
     @property
@@ -366,6 +609,7 @@ class Project:
     def load(self) -> "Project":
         data = json.loads(self.state_file.read_text())
         self.settings = Settings.from_dict(data.get("settings", {}))
+        self._reset_records()
         for key, record in data.get("steps", {}).items():
             if key in self.records:
                 self.records[key] = StepRecord(**{k: v for k, v in record.items()
@@ -385,8 +629,13 @@ class Project:
         """Create the folder layout, copy inputs and write MDPs. Returns what was done."""
         done = []
         self.settings = settings
+        self._reset_records()
         for sub in ("mdp", "logs", "checks", META):
             (self.root / sub).mkdir(parents=True, exist_ok=True)
+        if settings.mode == "readymade":
+            done += self._create_ready_made(settings)
+            self.save()
+            return done
         structure = Path(settings.structure).expanduser()
         if not structure.is_file():
             raise ValueError(f"Structure file not found: {structure}")
@@ -421,6 +670,37 @@ class Project:
         self.save()
         return done
 
+    def _create_ready_made(self, settings: Settings) -> list[str]:
+        system = detect_ready_made(Path(settings.source))
+        done = [f"Detected a {system.layout} system in {system.folder} ({system.forcefield})."]
+        shutil.copy2(system.structure, self.root / system.structure.name)
+        shutil.copy2(system.topology, self.root / "topol.top")
+        done.append(f"Copied {system.structure.name}, {system.topology.name} → topol.top")
+        copied = copy_includes(system.topology, self.root)
+        if copied:
+            done.append(f"Copied {len(copied)} included file(s): " + ", ".join(copied[:6])
+                        + (" …" if len(copied) > 6 else ""))
+        if system.index:
+            shutil.copy2(system.index, self.root / "index.ndx")
+            done.append("Copied index.ndx")
+        for stage in system.stages:
+            shutil.copy2(system.folder / f"{stage['key']}.mdp", self.mdp_path(stage["key"]))
+        done.append(f"Copied {len(system.stages)} MDP files into mdp/ (unchanged).")
+        readme = system.folder / "README"
+        if readme.is_file():
+            shutil.copy2(readme, self.meta / "source-README")
+        settings.source, settings.layout = str(system.folder), system.layout
+        settings.structure, settings.topology = str(system.structure), str(system.topology)
+        settings.index = "index.ndx" if system.index else ""
+        settings.stages, settings.forcefield, settings.family = system.stages, system.forcefield, system.family
+        settings.water = ""
+        dynamics = [mdp_values(self.mdp_path(s["key"])) for s in system.stages if s["kind"] != "em"]
+        if dynamics:
+            settings.temperature = _first_number(dynamics[-1].get("ref-t")) or settings.temperature
+            settings.pressure = _first_number(dynamics[-1].get("ref-p")) or settings.pressure
+        self._reset_records()
+        return done
+
     def _before(self, key: str) -> str:
         index = STEP_KEYS.index(key)
         return STEP_KEYS[index - 1] if index else "input"
@@ -429,6 +709,8 @@ class Project:
         return self.root / "mdp" / f"{kind}.mdp"
 
     def write_mdps(self, overwrite: bool = False) -> list[str]:
+        if self.settings.mode == "readymade":
+            return []  # a ready-made system keeps its own MDPs
         written = []
         (self.root / "mdp").mkdir(parents=True, exist_ok=True)
         for kind in ("ions", "em", "nvt", "npt", "md"):
@@ -497,7 +779,8 @@ class Project:
         record = self.records[key]
         if record.status != "done":
             return record.status
-        for earlier in STEP_KEYS[: STEP_KEYS.index(key)]:
+        keys = self.step_keys
+        for earlier in keys[: keys.index(key)]:
             other = self.records[earlier]
             if other.status == "done" and other.finished and record.finished and other.finished > record.finished:
                 return "stale"
@@ -507,7 +790,7 @@ class Project:
         return next((k for k, r in self.records.items() if r.status == "running"), None)
 
     def next_step(self) -> str | None:
-        for key in STEP_KEYS:
+        for key in self.step_keys:
             if self.display_status(key) not in ("done", "provided"):
                 return key
         return None
@@ -516,17 +799,18 @@ class Project:
         """Why `key` cannot run now, or None."""
         running = self.running_step()
         if running:
-            return f"{STEP_BY_KEY[running].title} is running."
-        for earlier in STEP_KEYS[: STEP_KEYS.index(key)]:
+            return f"{self.step_by_key[running].title} is running."
+        keys, by_key = self.step_keys, self.step_by_key
+        for earlier in keys[: keys.index(key)]:
             status = self.display_status(earlier)
             if status not in ("done", "provided"):
-                return f"Run {STEP_BY_KEY[earlier].title} first ({status})."
+                return f"Run {by_key[earlier].title} first ({status})."
         if self.records[key].status == "provided":
             return "This step was provided by your prepared system."
         return None
 
     def can_continue(self, key: str) -> bool:
-        return (STEP_BY_KEY[key].mdrun and self.records[key].status == "stopped"
+        return (self.step_by_key[key].mdrun and self.records[key].status == "stopped"
                 and (self.root / f"{key}.cpt").exists() and (self.root / f"{key}.tpr").exists())
 
     # -- scripts
@@ -536,6 +820,8 @@ class Project:
         maxwarn = f" -maxwarn {int(s.maxwarn)}" if s.maxwarn else ""
         gpu = {"auto": "", "cpu": " -nb cpu -pme cpu -bonded cpu",
                "gpu": " -nb gpu -pme gpu -bonded gpu"}.get(s.device, "")
+        if s.mode == "readymade":
+            return self._ready_made_commands(key, g, maxwarn, gpu, resume)
         if key == "topology":
             source = next(self.root.glob("input.*"), None)
             if not source:
@@ -562,14 +848,8 @@ class Project:
                     f"printf '%s\\n' {shlex.quote(s.solvent_group)} | {g} genion -s ions.tpr -o solv_ions.gro "
                     f"-p topol.top -pname {cation} -nname {anion} -conc {s.concentration:g}{neutral}"]
         step = STEP_BY_KEY[key]
-        energy = {
-            "em": ["Potential"],
-            "nvt": ["Temperature"],
-            "npt": ["Temperature", "Pressure", "Density"],
-            "md": ["Temperature", "Pressure", "Potential"],
-        }[key]
         extract = [f"printf '%s\\n\\n' {term} | {g} energy -f {key}.edr -o checks/{key}_{term.lower()}.xvg"
-                   for term in energy]
+                   for term in self.energy_terms(key)]
         if resume:
             return [f"{g} mdrun -deffnm {key} -cpi {key}.cpt{gpu}", *extract]
         coordinates = INPUT_COORDINATES[key]
@@ -581,11 +861,41 @@ class Project:
         mdrun = f"{g} mdrun -deffnm {key}{'' if key == 'em' else gpu}"
         return [grompp, mdrun, *extract]
 
+    def energy_terms(self, key: str) -> list[str]:
+        """Energy terms extracted after an mdrun step (what its checks need)."""
+        step = self.step_by_key[key]
+        if self.settings.mode != "readymade":
+            return {"em": ["Potential"], "nvt": ["Temperature"], "npt": ["Temperature", "Pressure", "Density"],
+                    "md": ["Temperature", "Pressure", "Potential"]}[key]
+        if step.kind == "em":
+            return ["Potential"]
+        pressure = mdp_values(self.mdp_path(key)).get("pcoupl", "no").lower() not in ("no", "")
+        terms = ["Temperature"] + (["Pressure", "Density"] if pressure else [])
+        return terms + (["Potential"] if step.kind == "prod" else [])
+
+    def _ready_made_commands(self, key: str, g: str, maxwarn: str, gpu: str, resume: bool) -> list[str]:
+        """The CHARMM-GUI README's commands for one stage, plus -t from the previous checkpoint."""
+        stage = next(d for d in self.settings.stages if d["key"] == key)
+        q = shlex.quote
+        extract = [f"printf '%s\\n\\n' {term} | {g} energy -f {q(key)}.edr -o checks/{q(key)}_{term.lower()}.xvg"
+                   for term in self.energy_terms(key)]
+        mdrun_flags = "" if stage["kind"] == "em" else gpu
+        if resume:
+            return [f"{g} mdrun -deffnm {q(key)} -cpi {q(key)}.cpt{mdrun_flags}", *extract]
+        grompp = f"{g} grompp -f mdp/{q(key)}.mdp -c {q(stage['coords'])} -p topol.top -o {q(key)}.tpr"
+        if stage.get("ref"):
+            grompp += f" -r {q(stage['ref'])}"
+        if stage.get("cpt"):
+            grompp += f" -t {q(stage['cpt'])}"
+        if self.settings.index:
+            grompp += f" -n {q(self.settings.index)}"
+        return [grompp + maxwarn, f"{g} mdrun -deffnm {q(key)}{mdrun_flags}", *extract]
+
     def write_script(self, key: str, gmx: Sequence[str], data_top: Path | None, resume: bool = False) -> Path:
         lines = self.commands(key, gmx, data_top, resume)
         body = "\n".join(lines)
         script = f"""#!/usr/bin/env bash
-# md-dashboard step '{key}' ({STEP_BY_KEY[key].title}) — generated {time.strftime('%Y-%m-%d %H:%M:%S')}
+# md-dashboard step '{key}' ({self.step_by_key[key].title}) — generated {time.strftime('%Y-%m-%d %H:%M:%S')}
 # Re-run by hand from the project folder with: bash {META}/run_{key}.sh
 set -euo pipefail
 trap 'exit 143' TERM INT
@@ -614,7 +924,7 @@ cp topol.top {META}/topol.after-{key}.top 2>/dev/null || true
         (self.root / "logs").mkdir(exist_ok=True)
         log = self.log_file(key)
         with open(log, "a" if resume else "w") as handle:
-            handle.write(f"### {'Continuing' if resume else 'Running'} {STEP_BY_KEY[key].title} "
+            handle.write(f"### {'Continuing' if resume else 'Running'} {self.step_by_key[key].title} "
                          f"at {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
             handle.flush()
             process = subprocess.Popen(["bash", str(script)], cwd=self.root, stdout=handle,
@@ -755,11 +1065,11 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
                 add("ok", f"Net charge {charge:+g} e → {final:+g} e.")
         else:
             add("warn", "Could not read the number of ions added from the genion output.")
-    elif key == "em":
+    elif project.step_by_key.get(key) and project.step_by_key[key].kind == "em":
         converged = re.search(r"converged to Fmax < (\S+) in (\d+) steps", log)
         epot = re.search(r"Potential Energy\s*=\s*(-?[\d.eE+]+)", log)
         fmax = re.search(r"Maximum force\s*=\s*([\d.eE+]+) on atom (\d+)", log)
-        emtol = float(_mdp_value(project.mdp_path("em"), "emtol") or 1000)
+        emtol = float(_mdp_value(project.mdp_path(key), "emtol") or 1000)
         if epot:
             metrics["potential_kj_mol"] = float(epot.group(1))
         if fmax:
@@ -768,6 +1078,13 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
             add("ok", f"Converged in {converged.group(2)} steps (Fmax < {emtol:g} kJ/mol/nm).")
         elif fmax and float(fmax.group(1)) < emtol:
             add("ok", f"Fmax {float(fmax.group(1)):.1f} < {emtol:g} kJ/mol/nm.")
+        elif s.mode == "readymade":
+            # CHARMM-GUI minimises for a fixed number of steps and continues into restrained 1-fs
+            # equilibration whether or not Fmax reached emtol; follow the source protocol.
+            add("warn", "Minimisation stopped before Fmax < emtol"
+                        + (f" (Fmax {float(fmax.group(1)):.3g} on atom {fmax.group(2)})" if fmax else "")
+                        + ". The system's own protocol continues into restrained equilibration; watch the next "
+                          "step for LINCS warnings.")
         else:
             add("fail", "Minimisation did not reach Fmax < emtol"
                         + (f" (Fmax {float(fmax.group(1)):.3g} on atom {fmax.group(2)})." if fmax else "."))
@@ -775,11 +1092,13 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
             value = float(epot.group(1))
             add("ok" if value < 0 else "fail", f"Potential energy {value:.4g} kJ/mol"
                 + ("" if value < 0 else " is positive; the structure has severe clashes."))
-        save_series(root / "checks" / "em_potential.xvg", "Step", "Potential (kJ/mol)", "Energy minimisation")
-    elif key in ("nvt", "npt", "md"):
-        target_t = float(_mdp_value(project.mdp_path(key), "ref-t") or s.temperature)
+        save_series(root / "checks" / f"{key}_potential.xvg", "Step", "Potential (kJ/mol)", "Energy minimisation")
+    elif project.step_by_key.get(key) and project.step_by_key[key].mdrun:
+        title = project.step_by_key[key].title
+        target_t = _first_number(_mdp_value(project.mdp_path(key), "ref-t")) or s.temperature
+        target_p = _first_number(_mdp_value(project.mdp_path(key), "ref-p")) or s.pressure
         _, temps = save_series(root / "checks" / f"{key}_temperature.xvg", "Time (ps)", "Temperature (K)",
-                               f"{key.upper()} temperature")
+                               f"{title} temperature")
         if temps:
             mean, sd = _mean_sd(temps)
             metrics["temperature_mean"], metrics["temperature_sd"] = mean, sd
@@ -787,17 +1106,17 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
             add("ok" if off <= 5 else "warn",
                 f"Temperature {mean:.1f} ± {sd:.1f} K (target {target_t:g} K"
                 + ("" if off <= 5 else "; average more than 5 K off — rule of thumb") + ").")
-        if key in ("npt", "md"):
+        if (root / "checks" / f"{key}_pressure.xvg").exists():
             _, pressures = save_series(root / "checks" / f"{key}_pressure.xvg", "Time (ps)", "Pressure (bar)",
-                                       f"{key.upper()} pressure")
+                                       f"{title} pressure")
             if pressures:
                 mean, sd = _mean_sd(pressures)
                 metrics["pressure_mean"], metrics["pressure_sd"] = mean, sd
-                add("info", f"Pressure {mean:.1f} ± {sd:.1f} bar (target {s.pressure:g} bar; "
+                add("info", f"Pressure {mean:.1f} ± {sd:.1f} bar (target {target_p:g} bar; "
                             "fluctuations of hundreds of bar are normal for small boxes).")
-        if key == "npt":
-            _, densities = save_series(root / "checks" / "npt_density.xvg", "Time (ps)", "Density (kg/m³)",
-                                       "NPT density")
+        if (root / "checks" / f"{key}_density.xvg").exists():
+            _, densities = save_series(root / "checks" / f"{key}_density.xvg", "Time (ps)", "Density (kg/m³)",
+                                       f"{title} density")
             if densities:
                 mean, sd = _mean_sd(densities)
                 metrics["density_mean"], metrics["density_sd"] = mean, sd
@@ -807,8 +1126,9 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
                     f"Density {mean:.1f} ± {sd:.1f} kg/m³; second half differs from first by {drift:+.1f}"
                     + ("" if 950 <= mean <= 1100 else " — outside 950–1100, unusual for an aqueous system "
                        "(rule of thumb)") + ".")
-        if key == "md":
-            save_series(root / "checks" / "md_potential.xvg", "Time (ps)", "Potential (kJ/mol)", "Production potential")
+        if (root / "checks" / f"{key}_potential.xvg").exists():
+            save_series(root / "checks" / f"{key}_potential.xvg", "Time (ps)", "Potential (kJ/mol)",
+                        f"{title} potential")
         md_log = root / f"{key}.log"
         text = md_log.read_text(errors="replace") if md_log.exists() else ""
         perf = re.search(r"Performance:\s+([\d.]+)", text)
@@ -816,8 +1136,36 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
             metrics["ns_per_day"] = float(perf.group(1))
             add("info", f"Performance {float(perf.group(1)):.1f} ns/day.")
         if "Finished mdrun" in text:
-            add("ok", f"{STEP_BY_KEY[key].title} finished.")
+            add("ok", f"{title} finished.")
         lincs = len(re.findall(r"LINCS WARNING", text))
         if lincs:
             add("warn", f"{lincs} LINCS warnings in {key}.log.")
     return checks, metrics
+
+
+def failure_checks(project: Project, key: str) -> list[Check]:
+    """Why a step failed, read from its log: grompp warnings or GROMACS's fatal error text."""
+    try:
+        log = project.log_file(key).read_text(errors="replace")
+    except OSError:
+        log = ""
+    checks: list[Check] = []
+    record = project.records.get(key)
+    if record and record.status == "stopped":
+        return [Check("info", "Stopped. If mdrun wrote a checkpoint, Continue from checkpoint resumes it.")]
+    too_many = re.search(r"Too many warnings \((\d+)\)", log)
+    if too_many:
+        checks.append(Check("fail", f"grompp stopped on {too_many.group(1)} warning(s). Fix the MDP or topology; "
+                                    "raise Max warns only after checking each warning is harmless."))
+        for match in list(re.finditer(r"WARNING \d+ \[([^\]]*)\]:\n((?:[ \t]+\S.*\n?)+)", log))[:4]:
+            text = " ".join(line.strip() for line in match.group(2).splitlines())
+            checks.append(Check("warn", f"{match.group(1).removeprefix('file ')}: {text[:400]}"))
+        return checks
+    fatal = re.search(r"Fatal error:\n(.*?)(?:\n\s*\n|For more information|-{10})", log, re.DOTALL)
+    if fatal:
+        checks.append(Check("fail", "GROMACS: " + " ".join(fatal.group(1).split())[:500]))
+    else:
+        tail = [line for line in log.splitlines() if line.strip() and not line.startswith("+ ")][-3:]
+        checks.append(Check("fail", f"Exit code {record.exit_code if record else '?'}. Last lines: "
+                                    + " | ".join(tail)[:400]))
+    return checks

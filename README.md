@@ -6,8 +6,7 @@ GROMACS molecular-dynamics simulations. It has five tabs:
 | Tab | Purpose | State |
 | --- | --- | --- |
 | Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, and download + build of any official GROMACS release for CPU or NVIDIA GPU | available |
-| GROMACS-TUI | Prepare and run a system step by step: topology, box, solvate, ions, minimise, NVT, NPT, production, with checks after each step | available |
-| Run | Run systems from GROMACS-TUI or ready-made CHARMM-GUI folders | planned (prepared-system runner available) |
+| GROMACS-TUI | Build and run a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production), or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber) with its own protocol; checks after each step | available |
 | Monitor | Live dashboard for running simulations | single log |
 | Analysis | Structural and thermodynamic analysis, step by step or automated | RMSD, RMSF, RoG |
 
@@ -18,6 +17,13 @@ GROMACS molecular-dynamics simulations. It has five tabs:
   range in `requirements.txt`); **Install all missing** does them together.
 - **GROMACS on this machine**: the detected or saved `gmx`, its version and GPU support. Verify and
   save a different command or executable as the default.
+- **Force fields**: lists the force fields of that GROMACS and adds the CHARMM36 port for GROMACS
+  (MacKerell lab, https://mackerell.umaryland.edu/charmm_ff.shtml#gromacs), which GROMACS does not ship.
+  The default is the lab's default, `charmm36-feb2026_cgenff-5.0` (CHARMM36/36m, standard LJ, as
+  CHARMM-GUI uses); CGenFF 4.6, LJ-PME and July 2022 ports are selectable. The archive is checked to
+  contain only the one `.ff` folder, extracted safely and moved into `share/gromacs/top`; the lab
+  publishes no checksums, so the source URL and the archive's MD5 are written to
+  `<name>.ff/md-dashboard-source.txt`.
 - **Get and build GROMACS**: the newest release is read from the official download page
   (manual.gromacs.org), together with its published MD5; older series are selectable. Choose
   **CPU only** or **GPU (NVIDIA CUDA)** and an install folder (default
@@ -49,9 +55,10 @@ workflow and run in order:
 | 7 NPT | grompp + mdrun | nvt.gro/.cpt → npt.gro/.cpt | temperature, pressure, density |
 | 8 Production | grompp + mdrun | npt.gro/.cpt → md.xtc/.edr/.log | temperature, pressure, ns/day |
 
-- **Starting points**: a protein PDB (runs pdb2gmx with the chosen force field and water model), or a
-  prepared system — structure + `.top` — entering at Box, Solvate, Ions or Minimisation. Files the
-  topology `#include`s beside it (e.g. `toppar/*.itp`, `posre*.itp`, local `.ff` folders) are copied.
+- **Starting points**: a protein PDB (runs pdb2gmx with the chosen force field and water model), a
+  prepared system — structure + `.top` — entering at Box, Solvate, Ions or Minimisation, or a
+  **ready-made system folder** (below). Files the topology `#include`s beside it (e.g. `toppar/*.itp`,
+  `posre*.itp`, local `.ff` folders) are copied.
 - **Force fields and water models** are listed from the selected GROMACS installation and from `.ff`
   folders in the project; water models come from each force field's `watermodels.dat`.
 - **MDP files** (`mdp/ions|em|nvt|npt|md.mdp`) are generated with the nonbonded settings of the force-field
@@ -65,9 +72,36 @@ workflow and run in order:
   to follow them). **Stop** sends SIGTERM so mdrun writes a checkpoint; **Continue from checkpoint**
   resumes. **Run all remaining** chains steps and stops at a failure or a failed check. Re-running a step
   marks later steps as needing a re-run. grompp warnings are not allowed unless you raise *Max warns*.
+- **Failures** are explained under Checks: grompp warnings with their text (and the advice to fix them
+  rather than raise *Max warns*), or GROMACS's fatal error message.
 - **Checks** are saved in `.md-dashboard/project.json`; energy series are saved under `checks/` as
   `.xvg`, `.csv` and `.png`. Thresholds marked *rule of thumb* (temperature within 5 K of target,
   density 950–1100 kg/m³) are sanity flags, not pass/fail criteria from the GROMACS documentation.
+
+### Ready-made systems (CHARMM-GUI)
+
+Give the input folder and the project (output) folder. The input is recognised as:
+
+- **CHARMM-GUI** (Solution or Membrane Builder, CHARMM36 or Amber): the download folder or its
+  `gromacs/` subfolder with `step*_input.gro`, `topol.top`, `index.ndx`, `toppar/` and the numbered
+  `step*_minimization/equilibration/production.mdp` files (e.g. 4.0 → 4.1 → 5, or 6.0 → 6.1 … 6.6 → 7).
+  The starting structure is read from the CHARMM-GUI `README` (`set init`).
+- **md-dashboard layout** (the earlier "Run prepared simulation" button): `box_mixed.gro`,
+  `system.top`, `em.mdp` → `npt_eq.mdp` → `npt_prod.mdp`.
+
+The structure, topology and included files, index and MDPs are copied into the project (the input folder
+is not changed) and each MDP becomes one step, run with the commands of the CHARMM-GUI README:
+`grompp -c <previous>.gro -r <input>.gro -n index.ndx` (`-r` only when the MDP's `define` turns on
+position restraints) and `mdrun -deffnm <mdp name>`. In addition, each stage after a dynamics stage
+reads the previous checkpoint with `-t`, which continues exactly instead of from the velocities stored
+in the `.gro`. Production runs as one `step7_production` (or `step5_production`) run rather than the
+README's 10 chunks; extend it with Continue. The step list shows each stage's ensemble, length,
+temperature and restraint strengths read from its MDP, and follows edits made in the MDP panel.
+
+The force field is taken from the topology: an `#include`d `<name>.ff`, or for CHARMM-GUI's own
+`toppar/forcefield.itp` from its `[ defaults ]` 1-4 scaling (CHARMM 1.0/1.0, Amber 0.5/0.8333,
+OPLS 0.5/0.5). CHARMM-GUI minimises for a fixed number of steps and goes on to restrained equilibration
+whether or not Fmax reached `emtol`; for ready-made systems this is therefore a warning, not a failure.
 
 ## Install and run
 
@@ -193,12 +227,13 @@ fatal-error logs, plus unit conversion, speed, ETA, and restarted simulations.
 ```text
 dashboard.py   Rich log dashboard and command-line interface
 environment.py Python dependency and GROMACS inspection/configuration
-tui.py         Textual app shell and tabs (Monitor, Analysis, placeholders)
+tui.py         Textual app shell and tabs (Home, GROMACS-TUI, Monitor, Analysis)
 home_tab.py    Home tab: overview, packages, GROMACS detection and build UI
 gromacs_build.py  Release lookup, prerequisite checks, and the GROMACS builder
 ui_common.py   Shared dialog and table helpers
 prep_pipeline.py  GROMACS-TUI steps: settings, MDP generation, scripts, detached runs, checks
 gromacs_tui_tab.py  GROMACS-TUI tab UI
+forcefields.py  CHARMM36 port download and installation into a GROMACS
 monitor.py     Repeated observations and live metric coordination
 parser.py      MDP, progress, energy, warning, and status parsing
 metrics.py     Speed and ETA calculations
@@ -213,8 +248,8 @@ tests/         Parser and calculation tests
   `gmx` path is saved in the dashboard settings.
 - The older plan-based installer in `environment.py` (`gromacs_install_plan`,
   `install_gromacs`) is no longer used by the TUI and is kept for its tests.
-- GROMACS-TUI targets solvated systems built with standard GROMACS tools; membranes,
-  ligand parameterisation and enhanced sampling need a prepared system (enter at a later step).
+- Building in GROMACS-TUI targets soluble proteins in water; membranes and ligands should be built in
+  CHARMM-GUI and run as a ready-made system. Enhanced sampling is not covered.
 - Time steps above 2 fs (hydrogen mass repartitioning) must be set by editing the MDP.
 - Temperature and pressure are parsed from log text.
 - A static partial log cannot reveal speed. Live speed requires observing it

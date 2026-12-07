@@ -32,6 +32,10 @@ STATUS_WORD = {"stale": "re-run needed", "provided": "provided"}
 CHECK_ICON = {"ok": ("✓", "green"), "warn": ("!", "yellow"), "fail": ("✗", "bold red"), "info": ("•", "cyan")}
 START_LABELS = {"box": "Box (structure needs a box)", "solvate": "Solvate (structure has a box)",
                 "ions": "Ions (already solvated)", "em": "Minimisation (complete system)"}
+BUILD_NOTE = ("Edge = minimum protein–box distance · Max warns = grompp warnings allowed (keep 0) · "
+              "Run on auto lets mdrun pick CPU/GPU")
+READY_NOTE = ("The system's own MDP files set the protocol; edit them in the MDP panel. Max warns = grompp "
+              "warnings allowed (keep 0) · Run on auto lets mdrun pick CPU/GPU")
 PROGRESS_LINE = re.compile(r"^\s*(imb F\s+\d+%\s+)?(pme/F[^s]*)?step \d+")
 
 
@@ -69,8 +73,10 @@ class GromacsPrepPane(Horizontal):
     }
     .prep-grid > Static { padding-top: 1; color: $text-muted; }
     #prep-mode { width: 100%; height: auto; }
-    #prep-prepared-fields { height: auto; display: none; }
-    #prep-steps { height: auto; max-height: 12; }
+    #prep-prepared-fields, #prep-ready-fields { height: auto; display: none; }
+    #prep-structure-fields, #prep-ff-fields, #prep-protocol-fields { height: auto; }
+    #prep-detect { height: auto; margin-top: 1; }
+    #prep-steps { height: auto; max-height: 16; }
     #prep-step-info, #prep-checks, #prep-progress-text { height: auto; margin-top: 1; }
     #prep-mdp-card { display: none; }
     #prep-mdp { height: 16; }
@@ -96,6 +102,26 @@ class GromacsPrepPane(Horizontal):
         self.ff_options: list[tuple[str, str]] = []
         self.water_options: list[tuple[str, str]] = []
         self.forcefield_dirs: dict[str, Path] = {}
+        self.detected: pp.ReadyMade | None = None
+
+    # The project's steps: the fixed build steps, or a ready-made system's own stages.
+    def _steps(self) -> tuple[pp.Step, ...]:
+        if self.project:
+            return self.project.steps
+        if self.detected and self._mode() == "readymade":
+            return pp.steps_from_stages(self.detected.stages)  # preview before the project exists
+        return pp.STEPS
+
+    def _keys(self) -> tuple[str, ...]:
+        return tuple(step.key for step in self._steps())
+
+    def _by_key(self) -> dict[str, pp.Step]:
+        return {step.key: step for step in self._steps()}
+
+    def _mode(self) -> str:
+        if self.query_one("#prep-mode-ready", RadioButton).value:
+            return "readymade"
+        return "prepared" if self.query_one("#prep-mode-prepared", RadioButton).value else "pdb"
 
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -114,53 +140,65 @@ class GromacsPrepPane(Horizontal):
                 with RadioSet(id="prep-mode"):
                     yield RadioButton("Protein structure (PDB → pdb2gmx)", id="prep-mode-pdb", value=True)
                     yield RadioButton("Prepared system (structure + topology)", id="prep-mode-prepared")
-                yield Static("Structure file (.pdb or .gro)", classes="field-label")
-                yield Input(placeholder="/path/to/protein.pdb", id="prep-structure")
+                    yield RadioButton("Ready-made system folder (CHARMM-GUI: CHARMM36 or Amber)", id="prep-mode-ready")
+                with Vertical(id="prep-ready-fields"):
+                    yield Static("Input folder: a CHARMM-GUI download (or its gromacs/ folder), or a folder with "
+                                 "box_mixed.gro, system.top, em/npt_eq/npt_prod.mdp. It is copied into the project "
+                                 "folder above (the output folder); the original is not changed.",
+                                 classes="field-label")
+                    yield Input(placeholder="/path/to/charmm-gui-1234567/gromacs", id="prep-source")
+                    yield Static("", id="prep-detect")
+                with Vertical(id="prep-structure-fields"):
+                    yield Static("Structure file (.pdb or .gro)", classes="field-label")
+                    yield Input(placeholder="/path/to/protein.pdb", id="prep-structure")
                 with Vertical(id="prep-prepared-fields"):
                     yield Static("Topology (.top); files it #includes beside it are copied too", classes="field-label")
                     yield Input(placeholder="/path/to/topol.top", id="prep-topology")
                     yield Static("Start at", classes="field-label")
                     yield Select([(label, key) for key, label in START_LABELS.items()], id="prep-start",
                                  value="box", allow_blank=False)
-                yield Static("Force field", classes="field-label")
-                yield Select([], id="prep-ff", prompt="Looking for force fields…")
-                yield Static("Water model", classes="field-label")
-                yield Select([], id="prep-water", prompt="Choose a force field first")
-                yield Checkbox("Ignore hydrogens in the PDB and rebuild them (-ignh)", value=True, id="prep-ignh")
+                with Vertical(id="prep-ff-fields"):
+                    yield Static("Force field", classes="field-label")
+                    yield Select([], id="prep-ff", prompt="Looking for force fields…")
+                    yield Static("Water model", classes="field-label")
+                    yield Select([], id="prep-water", prompt="Choose a force field first")
+                    yield Checkbox("Ignore hydrogens in the PDB and rebuild them (-ignh)", value=True,
+                                   id="prep-ignh")
             with Vertical(classes="prep-card") as card:
                 card.border_title = "Simulation settings"
-                with Grid(classes="prep-grid"):
-                    yield Static("Box")
-                    yield Select([(b, b) for b in ("dodecahedron", "cubic", "octahedron", "triclinic")],
-                                 value="dodecahedron", allow_blank=False, id="prep-boxtype")
-                    yield Static("Edge (nm)")
-                    yield Input("1.0", id="prep-boxd")
-                    yield Static("Salt")
-                    yield Select([("NaCl", "NaCl"), ("KCl", "KCl")], value="NaCl", allow_blank=False, id="prep-salt")
-                    yield Static("Salt (M)")
-                    yield Input("0.15", id="prep-conc")
-                    yield Static("Temp (K)")
-                    yield Input("300", id="prep-temp")
-                    yield Static("Pressure (bar)")
-                    yield Input("1.0", id="prep-press")
-                    yield Static("NVT (ps)")
-                    yield Input("100", id="prep-nvt")
-                    yield Static("NPT (ps)")
-                    yield Input("100", id="prep-npt")
-                    yield Static("Prod. (ns)")
-                    yield Input("10", id="prep-md")
-                    yield Static("dt (fs)")
-                    yield Input("2", id="prep-dt")
+                with Vertical(id="prep-protocol-fields"):
+                    with Grid(classes="prep-grid"):
+                        yield Static("Box")
+                        yield Select([(b, b) for b in ("dodecahedron", "cubic", "octahedron", "triclinic")],
+                                     value="dodecahedron", allow_blank=False, id="prep-boxtype")
+                        yield Static("Edge (nm)")
+                        yield Input("1.0", id="prep-boxd")
+                        yield Static("Salt")
+                        yield Select([("NaCl", "NaCl"), ("KCl", "KCl")], value="NaCl", allow_blank=False, id="prep-salt")
+                        yield Static("Salt (M)")
+                        yield Input("0.15", id="prep-conc")
+                        yield Static("Temp (K)")
+                        yield Input("300", id="prep-temp")
+                        yield Static("Pressure (bar)")
+                        yield Input("1.0", id="prep-press")
+                        yield Static("NVT (ps)")
+                        yield Input("100", id="prep-nvt")
+                        yield Static("NPT (ps)")
+                        yield Input("100", id="prep-npt")
+                        yield Static("Prod. (ns)")
+                        yield Input("10", id="prep-md")
+                        yield Static("dt (fs)")
+                        yield Input("2", id="prep-dt")
+                        yield Static("Water group")
+                        yield Input("SOL", id="prep-solgroup")
+                    yield Checkbox("Neutralise the net charge with counter-ions", value=True, id="prep-neutral")
+                with Grid(classes="prep-grid", id="prep-run-grid"):
                     yield Static("Run on")
                     yield Select([("auto", "auto"), ("GPU", "gpu"), ("CPU", "cpu")],
                                  value="auto", allow_blank=False, id="prep-device")
-                    yield Static("Water group")
-                    yield Input("SOL", id="prep-solgroup")
                     yield Static("Max warns")
                     yield Input("0", id="prep-maxwarn")
-                yield Static("Edge = minimum protein–box distance · Max warns = grompp warnings allowed (keep 0) · "
-                             "Run on auto lets mdrun pick CPU/GPU", classes="status-line")
-                yield Checkbox("Neutralise the net charge with counter-ions", value=True, id="prep-neutral")
+                yield Static(BUILD_NOTE, classes="status-line", id="prep-settings-note")
                 with Horizontal(classes="prep-actions"):
                     yield Button("Save settings and rewrite MDP files", id="prep-save", disabled=True)
                 yield Static("", id="prep-settings-status", classes="status-line")
@@ -261,9 +299,69 @@ class GromacsPrepPane(Horizontal):
 
     @on(RadioSet.Changed, "#prep-mode")
     def _mode_changed(self) -> None:
-        prepared = self.query_one("#prep-mode-prepared", RadioButton).value
-        self.query_one("#prep-prepared-fields").display = prepared
-        self.query_one("#prep-ignh").display = not prepared
+        mode = self._mode()
+        ready = mode == "readymade"
+        self.query_one("#prep-prepared-fields").display = mode == "prepared"
+        self.query_one("#prep-ignh").display = mode == "pdb"
+        self.query_one("#prep-ready-fields").display = ready
+        for widget_id in ("#prep-structure-fields", "#prep-ff-fields", "#prep-protocol-fields"):
+            self.query_one(widget_id).display = not ready
+        self.query_one("#prep-save", Button).label = "Save run settings" if ready else \
+            "Save settings and rewrite MDP files"
+        self.query_one("#prep-settings-note", Static).update(READY_NOTE if ready else BUILD_NOTE)
+        if not self.project:
+            self._preview_steps()
+
+    def _preview_steps(self) -> None:
+        self._render_steps(force=True)
+        self._select(self._keys()[0])
+
+    @on(Input.Changed, "#prep-source")
+    def _source_changed(self, event: Input.Changed) -> None:
+        if self.project:  # an open project shows what it was created from
+            return
+        raw = event.value.strip()
+        if self.detected:
+            self.detected = None
+            self._preview_steps()
+        if not raw:
+            self.query_one("#prep-detect", Static).update("")
+            return
+        self._detect_worker(Path(raw).expanduser())
+
+    @work(thread=True, exclusive=True, group="prep-detect")
+    def _detect_worker(self, folder: Path) -> None:
+        try:
+            result: pp.ReadyMade | str = pp.detect_ready_made(folder)
+        except (OSError, ValueError) as error:
+            result = str(error)
+        self.app.call_from_thread(self._show_detection, result)
+
+    def _show_detection(self, result: "pp.ReadyMade | str") -> None:
+        widget = self.query_one("#prep-detect", Static)
+        if isinstance(result, str):
+            self.detected = None
+            widget.update(Text(result, style="yellow"))
+            return
+        self.detected = result
+        self._preview_steps()
+        widget.update(self._system_summary(result.layout, result.forcefield, result.structure.name, result.atoms,
+                                           result.index is not None, result.stages, result.notes))
+
+    @staticmethod
+    def _system_summary(layout: str, forcefield: str, structure: str, atoms: int | None, index: bool,
+                        stages: list[dict], notes: list[str]) -> Text:
+        text = Text()
+        text.append(f"✓ {layout} system", style="bold green")
+        text.append(f" · {forcefield}\n", style="green")
+        text.append(f"{structure}" + (f", {atoms:,} atoms" if atoms else "") + " · topol.top"
+                    + (" · index.ndx" if index else "") + "\n", style="dim")
+        for number, stage in enumerate(stages, 1):
+            text.append(f"  {number}. {stage['title']:<18}", style="bold")
+            text.append(f"{stage['tool']}\n", style="cyan")
+        for note in notes:
+            text.append(note + "\n", style="dim")
+        return text
 
     @on(Input.Changed, "#prep-topology")
     def _topology_changed(self, event: Input.Changed) -> None:
@@ -296,10 +394,15 @@ class GromacsPrepPane(Horizontal):
     def _form_settings(self, base: pp.Settings | None = None) -> pp.Settings:
         s = pp.Settings(**vars(base)) if base else pp.Settings()
         if base is None:
-            s.mode = "prepared" if self.query_one("#prep-mode-prepared", RadioButton).value else "pdb"
+            s.mode = self._mode()
             s.structure = self.query_one("#prep-structure", Input).value.strip()
             s.topology = self.query_one("#prep-topology", Input).value.strip()
             s.start_at = str(self.query_one("#prep-start", Select).value)
+            s.source = self.query_one("#prep-source", Input).value.strip()
+        s.device = str(self.query_one("#prep-device", Select).value)
+        s.maxwarn = int(self._number("#prep-maxwarn", "Allowed warnings", cast=int, minimum=0))
+        if s.mode == "readymade":
+            return s  # the system's own MDPs and force field are used
         forcefield = self.query_one("#prep-ff", Select).value
         water = self.query_one("#prep-water", Select).value
         if not isinstance(forcefield, str) or not forcefield:
@@ -321,13 +424,17 @@ class GromacsPrepPane(Horizontal):
         s.dt_fs = self._number("#prep-dt", "Time step", minimum=0.1)
         if s.dt_fs > 2.0:
             raise ValueError("Time steps above 2 fs need hydrogen mass repartitioning; edit the MDP by hand.")
-        s.device = str(self.query_one("#prep-device", Select).value)
         s.solvent_group = self.query_one("#prep-solgroup", Input).value.strip() or "SOL"
-        s.maxwarn = int(self._number("#prep-maxwarn", "Allowed warnings", cast=int, minimum=0))
         return s
 
     def _fill_form(self, s: pp.Settings) -> None:
-        self.query_one("#prep-mode-prepared" if s.mode == "prepared" else "#prep-mode-pdb", RadioButton).value = True
+        button = {"prepared": "#prep-mode-prepared", "readymade": "#prep-mode-ready"}.get(s.mode, "#prep-mode-pdb")
+        self.query_one(button, RadioButton).value = True
+        self.query_one("#prep-source", Input).value = s.source
+        if s.mode == "readymade":
+            self.query_one("#prep-detect", Static).update(self._system_summary(
+                s.layout, s.forcefield, Path(s.structure).name, None, bool(s.index), s.stages,
+                [f"Copied from {s.source}"]))
         self.query_one("#prep-structure", Input).value = s.structure
         self.query_one("#prep-topology", Input).value = s.topology
         self.query_one("#prep-start", Select).value = s.start_at if s.start_at in START_LABELS else "box"
@@ -342,7 +449,7 @@ class GromacsPrepPane(Horizontal):
                                  ("#prep-dt", s.dt_fs), ("#prep-maxwarn", s.maxwarn)):
             self.query_one(widget_id, Input).value = f"{value:g}" if isinstance(value, float) else str(value)
         self.query_one("#prep-solgroup", Input).value = s.solvent_group
-        for widget_id in ("#prep-mode", "#prep-structure", "#prep-topology", "#prep-start"):
+        for widget_id in ("#prep-mode", "#prep-structure", "#prep-topology", "#prep-start", "#prep-source"):
             self.query_one(widget_id).disabled = True
 
     # ---------------------------------------------------------------- project
@@ -365,12 +472,15 @@ class GromacsPrepPane(Horizontal):
         self.project = project
         project.refresh()
         self._fill_form(project.settings)
+        self._mode_changed()
         save_user_setting("last_project_folder", str(project.root))
-        self.query_one("#prep-project-status", Static).update(
-            Text(f"Opened {project.root}", style="green"))
+        opened = Text(f"Opened {project.root}", style="green")
+        if project.settings.mode == "readymade":
+            opened.append(f"\n{project.settings.layout} system · {project.settings.forcefield}", style="dim")
+        self.query_one("#prep-project-status", Static).update(opened)
         self.query_one("#prep-save", Button).disabled = False
         self.query_one("#prep-create", Button).disabled = True
-        self.selected = project.running_step() or project.next_step() or pp.STEP_KEYS[-1]
+        self.selected = project.running_step() or project.next_step() or project.step_keys[-1]
         self.load_forcefields()
         self._render_steps(force=True)
         self._select(self.selected)
@@ -390,7 +500,11 @@ class GromacsPrepPane(Horizontal):
         except ValueError as error:
             self.query_one("#prep-project-status", Static).update(Text(str(error), style="red"))
             return
-        if not settings.structure:
+        if settings.mode == "readymade" and not self.detected:
+            self.query_one("#prep-project-status", Static).update(
+                Text("Enter a ready-made system folder that is recognised (see Starting point).", style="red"))
+            return
+        if settings.mode != "readymade" and not settings.structure:
             self.query_one("#prep-project-status", Static).update(Text("Choose a structure file.", style="red"))
             return
 
@@ -407,9 +521,20 @@ class GromacsPrepPane(Horizontal):
             self._open_project(folder, quiet=True)
 
         non_empty = folder.exists() and any(folder.iterdir())
-        message = (f"Create a project in {folder}?\n\n"
-                   f"Starting point: {'PDB → pdb2gmx' if settings.mode == 'pdb' else 'prepared system, start at ' + START_LABELS[settings.start_at]}\n"
-                   f"Force field {settings.forcefield}, water {settings.water} ({pp.NONBONDED[settings.family][0]}).")
+        if settings.mode == "readymade":
+            system = self.detected
+            if system.folder.resolve() == folder.resolve():
+                self.query_one("#prep-project-status", Static).update(Text(
+                    "Choose a different project (output) folder; the input folder is left as it is.", style="red"))
+                return
+            message = (f"Copy the {system.layout} system ({system.forcefield}) from\n{system.folder}\ninto "
+                       f"{folder} and run its {len(system.stages)} stages there with its own MDP files?\n\n"
+                       + " → ".join(stage["title"] for stage in system.stages))
+        else:
+            message = (f"Create a project in {folder}?\n\n"
+                       f"Starting point: {'PDB → pdb2gmx' if settings.mode == 'pdb' else 'prepared system, start at ' + START_LABELS[settings.start_at]}\n"
+                       f"Force field {settings.forcefield}, water {settings.water} "
+                       f"({pp.NONBONDED[settings.family][0]}).")
         if non_empty:
             message += "\n\nThe folder is not empty; files with the workflow's names will be overwritten."
         self.app.push_screen(ConfirmDialog(message), go)
@@ -421,6 +546,14 @@ class GromacsPrepPane(Horizontal):
             settings = self._form_settings(self.project.settings)
         except ValueError as error:
             self.query_one("#prep-settings-status", Static).update(Text(str(error), style="red"))
+            return
+
+        if settings.mode == "readymade":
+            self.project.settings = settings
+            self.project.save()
+            self._refresh_info()
+            self.query_one("#prep-settings-status", Static).update(
+                Text("Saved. Used from the next step you run.", style="green"))
             return
 
         def go(ok: bool | None) -> None:
@@ -443,23 +576,29 @@ class GromacsPrepPane(Horizontal):
         return self.project.display_status(key) if self.project else "pending"
 
     def _render_steps(self, force: bool = False) -> None:
-        statuses = [self._status(k) for k in pp.STEP_KEYS]
-        signature = "|".join(statuses) + f"|{self.project.root if self.project else ''}"
+        keys = self._keys()
+        statuses = [self._status(k) for k in keys]
+        signature = "|".join(statuses) + "|" + ",".join(keys) + f"|{self.project.root if self.project else ''}"
         if not force and signature == self.step_signature:
             return
         self.step_signature = signature
         option_list = self.query_one("#prep-steps", OptionList)
         highlighted = option_list.highlighted
         option_list.clear_options()
-        for index, (step, status) in enumerate(zip(pp.STEPS, statuses), 1):
+        width = max(13, *(len(step.title) + 1 for step in self._steps()))
+        tool_width = max(17, *(len(step.tool) + 2 for step in self._steps()))
+        for index, (step, status) in enumerate(zip(self._steps(), statuses), 1):
             icon, style = STATUS_ICON.get(status, ("?", "white"))
             label = Text()
             label.append(f" {icon} ", style=style)
-            label.append(f"{index}. {step.title:<13}", style="bold")
-            label.append(f"{step.tool:<17}", style="dim")
+            label.append(f"{index}. {step.title:<{width}}", style="bold")
+            label.append(f"{step.tool:<{tool_width}}", style="dim")
             label.append(STATUS_WORD.get(status, status), style=style)
             option_list.add_option(Option(label, id=step.key))
-        option_list.highlighted = highlighted if highlighted is not None else pp.STEP_KEYS.index(self.selected)
+        if self.selected not in keys:
+            self.selected = keys[0]
+        option_list.highlighted = highlighted if highlighted is not None and highlighted < len(keys) \
+            else keys.index(self.selected)
 
     @on(OptionList.OptionHighlighted, "#prep-steps")
     def _step_highlighted(self, event: OptionList.OptionHighlighted) -> None:
@@ -470,7 +609,7 @@ class GromacsPrepPane(Horizontal):
         if self.mdp_dirty and self.mdp_loaded_for and self.mdp_loaded_for != key:
             self.app.notify(f"Unsaved changes to mdp/{self.mdp_loaded_for}.mdp were discarded.", severity="warning")
         self.selected = key
-        step = pp.STEP_BY_KEY[key]
+        step = self._by_key()[key]
         mdp_card = self.query_one("#prep-mdp-card")
         mdp_card.display = bool(step.mdp and self.project)
         if step.mdp and self.project and self.mdp_loaded_for != step.mdp:
@@ -486,9 +625,9 @@ class GromacsPrepPane(Horizontal):
 
     def _refresh_info(self) -> None:
         key = self.selected
-        step = pp.STEP_BY_KEY[key]
+        step = self._by_key()[key]
         info = Text()
-        info.append(f"{pp.STEP_KEYS.index(key) + 1}. {step.title}", style="bold")
+        info.append(f"{self._keys().index(key) + 1}. {step.title}", style="bold")
         info.append(f"  ({step.tool})\n", style="dim")
         info.append(step.summary + "\n")
         project = self.project
@@ -554,7 +693,7 @@ class GromacsPrepPane(Horizontal):
         project = self.project
         if not project:
             return False
-        step = pp.STEP_BY_KEY[key]
+        step = self._by_key()[key]
         if step.mdp and self.mdp_dirty and self.mdp_loaded_for == step.mdp:
             self._save_mdp()
         gmx = self._current_gmx()
@@ -566,7 +705,7 @@ class GromacsPrepPane(Horizontal):
             return False
         self.monitor, self.monitor_key = None, ""
         if self.selected != key:
-            self.query_one("#prep-steps", OptionList).highlighted = pp.STEP_KEYS.index(key)
+            self.query_one("#prep-steps", OptionList).highlighted = self._keys().index(key)
         self._select(key)
         self._render_steps()
         return True
@@ -576,9 +715,10 @@ class GromacsPrepPane(Horizontal):
         if not project:
             return
         if project.records[key].status in ("done", "failed", "stopped"):
-            later = [pp.STEP_BY_KEY[k].title for k in pp.STEP_KEYS[pp.STEP_KEYS.index(key) + 1:]
+            keys, by_key = self._keys(), self._by_key()
+            later = [by_key[k].title for k in keys[keys.index(key) + 1:]
                      if project.records[k].status == "done"]
-            message = f"Run {pp.STEP_BY_KEY[key].title} again? Its outputs are overwritten."
+            message = f"Run {by_key[key].title} again? Its outputs are overwritten."
             if later:
                 message += f"\n\nLater steps that already ran ({', '.join(later)}) will need re-running."
             self.app.push_screen(ConfirmDialog(message), lambda ok: ok and self._launch(key))
@@ -588,7 +728,7 @@ class GromacsPrepPane(Horizontal):
     def _run_all(self) -> None:
         if not self.project or not self.project.next_step():
             return
-        remaining = [pp.STEP_BY_KEY[k].title for k in pp.STEP_KEYS
+        remaining = [self._by_key()[k].title for k in self._keys()
                      if self.project.display_status(k) not in ("done", "provided")]
 
         def go(ok: bool | None) -> None:
@@ -611,7 +751,7 @@ class GromacsPrepPane(Horizontal):
                 self.project.stop(key)
                 self.query_one("#prep-progress-text", Static).update("Stopping… mdrun writes a checkpoint first.")
 
-        step = pp.STEP_BY_KEY[key]
+        step = self._by_key()[key]
         extra = " mdrun writes a checkpoint, so you can continue later." if step.mdrun else ""
         self.app.push_screen(ConfirmDialog(f"Stop {step.title}?{extra}"), go)
 
@@ -669,12 +809,14 @@ class GromacsPrepPane(Horizontal):
 
     def _on_finished(self, key: str) -> None:
         record = self.project.records[key]
-        title = pp.STEP_BY_KEY[key].title
+        title = self._by_key()[key].title
         if record.status == "done":
             self.checking.add(key)
             self._check_worker(key)
         else:
             self.run_all = False
+            record.checks = [{"level": c.level, "message": c.message} for c in pp.failure_checks(self.project, key)]
+            self.project.save()
             self.app.notify(f"{title} {record.status} (exit {record.exit_code}). See the step log.",
                             severity="error" if record.status == "failed" else "warning")
             if key == self.selected:
@@ -697,7 +839,7 @@ class GromacsPrepPane(Horizontal):
         record.metrics = metrics
         self.project.save()
         failed = any(c.level == "fail" for c in checks)
-        title = pp.STEP_BY_KEY[key].title
+        title = self._by_key()[key].title
         self.app.notify(f"{title} finished" + (" — a check failed." if failed else "."),
                         severity="error" if failed else "information")
         if key == self.selected:
@@ -740,17 +882,17 @@ class GromacsPrepPane(Horizontal):
         key = project.running_step() if project else None
         if not key or key != self.selected:
             if key and key != self.selected:
-                text_widget.update(Text(f"▶ {pp.STEP_BY_KEY[key].title} is running.", style="yellow"))
+                text_widget.update(Text(f"▶ {self._by_key()[key].title} is running.", style="yellow"))
             elif self.selected in self.checking:
                 text_widget.update(Text("Reading outputs and checking the results…", style="dim"))
             else:
                 text_widget.update("")
             bar.display = False
             return
-        step = pp.STEP_BY_KEY[key]
+        step = self._by_key()[key]
         record = project.records[key]
         elapsed = time.time() - (record.started or time.time())
-        if not step.mdrun or key == "em":
+        if not step.mdrun or step.kind == "em":
             text_widget.update(Text(f"▶ Running · {_duration(elapsed)}", style="yellow"))
             bar.display = False
             return

@@ -23,6 +23,7 @@ from textual.widgets import (
     Button, Input, ProgressBar, RadioButton, RadioSet, RichLog, Select, Static,
 )
 
+import forcefields as ffs
 import gromacs_build as gb
 from environment import (
     EnvironmentCheck,
@@ -39,9 +40,9 @@ from ui_common import ConfirmDialog, status_text
 
 TAB_GUIDE = (
     ("Home", "Set up this machine: Python packages, download and build GROMACS (CPU or GPU).", "ready"),
-    ("GROMACS-TUI", "Prepare and run a system step by step: topology, box, solvate, ions, minimise, NVT, NPT, "
-                    "production, with checks after each step.", "ready"),
-    ("Run", "Run systems prepared in GROMACS-TUI or ready-made CHARMM-GUI folders.", "planned"),
+    ("GROMACS-TUI", "Build a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production) "
+                    "or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber), with checks after each step.",
+     "ready"),
     ("Monitor", "Live dashboard for running simulations (one log today; several jobs planned).", "partial"),
     ("Analysis", "Structural and thermodynamic analysis, one step at a time or automated.", "partial"),
 )
@@ -167,6 +168,8 @@ class HomePane(Horizontal):
     def __init__(self) -> None:
         super().__init__(id="home-pane")
         self.report: EnvironmentReport | None = None
+        self.ff_top: Path | None = None
+        self.ff_busy = False
         self.gpu: tuple[str, float, str] | None = None
         self.latest: gb.Release | None = None
         self.release_note = ""
@@ -207,6 +210,16 @@ class HomePane(Horizontal):
                     yield Button("Verify command", id="verify-gromacs", variant="primary")
                     yield Button("Save as default", id="save-gromacs", disabled=True)
                 yield Static("", id="gromacs-status", classes="status-line")
+            with Vertical(classes="home-card", id="ff-card") as card:
+                card.border_title = "Force fields"
+                yield Static("Waiting for GROMACS…", id="ff-view")
+                yield Static("Add the CHARMM36 port for GROMACS (MacKerell lab) to the GROMACS above",
+                             classes="field-label")
+                yield Select([(f"{port.name} — {port.description}", port.name) for port in ffs.CHARMM36_PORTS],
+                             value=ffs.CHARMM36_PORTS[0].name, allow_blank=False, id="ff-port")
+                with Horizontal(classes="home-actions"):
+                    yield Button("Add to this GROMACS", id="ff-install", variant="success", disabled=True)
+                yield Static("", id="ff-status", classes="status-line")
             with Vertical(classes="home-card", id="build-card") as card:
                 card.border_title = "Get and build GROMACS"
                 yield Static("Looking up the latest GROMACS release…", id="build-intro")
@@ -395,6 +408,84 @@ class HomePane(Horizontal):
                 note.append(f"source {prefix / 'bin' / 'GMXRC'}", style="bold")
                 parts.append(note)
         self.query_one("#gromacs-current", Static).update(Group(*parts))
+        if report.installation:
+            self._forcefield_worker(report.installation.command)
+        else:
+            self.ff_top = None
+            self.query_one("#ff-view", Static).update(Text("Needs a working GROMACS.", style="dim"))
+            self.query_one("#ff-install", Button).disabled = True
+
+    # ------------------------------------------------------------ force fields
+    @work(thread=True, exclusive=True, group="ff-scan")
+    def _forcefield_worker(self, command: tuple[str, ...]) -> None:
+        import prep_pipeline as pp
+        top = pp.gromacs_data_top(command, gromacs_environment(command))
+        names = [name for name, _ in pp.list_forcefields(top, None)]
+        self.app.call_from_thread(self._show_forcefields, top, names)
+
+    def _show_forcefields(self, top: Path | None, names: list[str]) -> None:
+        self.ff_top = top
+        view = self.query_one("#ff-view", Static)
+        if not top:
+            view.update(Text("Could not find this GROMACS's share/gromacs/top folder.", style="yellow"))
+            self.query_one("#ff-install", Button).disabled = True
+            return
+        charmm36 = [n for n in names if n.lower().startswith("charmm36")]
+        text = Text()
+        text.append(f"{len(names)} force fields in {top}\n", style="bold")
+        text.append(", ".join(names) + "\n", style="dim")
+        text.append("CHARMM36: ", style="bold")
+        text.append(", ".join(charmm36) if charmm36 else "not installed (GROMACS ships only CHARMM27)",
+                    style="green" if charmm36 else "yellow")
+        view.update(text)
+        self._update_ff_button()
+
+    @on(Select.Changed, "#ff-port")
+    def _update_ff_button(self) -> None:
+        name = self.query_one("#ff-port", Select).value
+        top = self.ff_top
+        done = ffs.installed(top, str(name))
+        button = self.query_one("#ff-install", Button)
+        button.disabled = not top or done or self.ff_busy
+        button.label = "Already installed" if done else "Add to this GROMACS"
+
+    def _confirm_ff_install(self) -> None:
+        top = self.ff_top
+        port = next(p for p in ffs.CHARMM36_PORTS if p.name == self.query_one("#ff-port", Select).value)
+        if not top:
+            return
+
+        def confirmed(ok: bool | None) -> None:
+            if ok:
+                self.ff_busy = True
+                self._update_ff_button()
+                self.query_one("#ff-status", Static).update("Downloading…")
+                self._ff_install_worker(port, top)
+
+        self.app.push_screen(ConfirmDialog(
+            f"Download {port.name} from the MacKerell lab (about 2 MB) and add it to\n{top}?\n\n"
+            f"{port.description}.\n\nThe source URL and the archive's MD5 are saved inside the folder."),
+            confirmed)
+
+    @work(thread=True, group="ff-install")
+    def _ff_install_worker(self, port: "ffs.ForceFieldPort", top: Path) -> None:
+        lines: list[str] = []
+        try:
+            folder = ffs.install_forcefield(port, top, log=lines.append)
+            ok, message = True, f"Installed {folder.name}. It is now in the GROMACS-TUI force-field list."
+        except (OSError, ValueError) as error:
+            ok, message = False, str(error)
+        self.app.call_from_thread(self._ff_installed, ok, message, lines)
+
+    def _ff_installed(self, ok: bool, message: str, lines: list[str]) -> None:
+        self.ff_busy = False
+        detail = "\n".join(lines[1:]) if ok else message
+        self.query_one("#ff-status", Static).update(Text(detail if ok else message, style="green" if ok else "red"))
+        self.app.notify(message, severity="information" if ok else "error")
+        if self.report and self.report.installation:
+            self._forcefield_worker(self.report.installation.command)
+        for pane in self.app.query("GromacsPrepPane").results():
+            pane.load_forcefields()
 
     # -------------------------------------------------------------- packages
     def _install(self, checks: list[EnvironmentCheck]) -> None:
@@ -726,6 +817,7 @@ class HomePane(Horizontal):
             "start-build": lambda: self._check_prereqs(then_build=True),
             "cancel-build": self._cancel_build,
             "install-prereqs": self._confirm_prereq_install,
+            "ff-install": self._confirm_ff_install,
         }
         if button_id in self.install_targets:
             self._install([self.install_targets[button_id]])
