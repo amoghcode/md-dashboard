@@ -5,7 +5,7 @@ GROMACS molecular-dynamics simulations. It has five tabs:
 
 | Tab | Purpose | State |
 | --- | --- | --- |
-| Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, and download + build of any official GROMACS release for CPU or NVIDIA GPU | available |
+| Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, download + build of any official GROMACS release for CPU or NVIDIA GPU, and a benchmark of this machine | available |
 | GROMACS-TUI | Build and run a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production), or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber) with its own protocol; checks after each step | available |
 | Tools | Force-field converter (AMBER / CHARMM / GROMACS, via ParmEd), MDP writer, and job-script writer for SLURM, PBS Pro, Torque, SGE and LSF | available |
 | Monitor | Every mdrun running on this machine plus watched logs and folders, in one live table with the detailed dashboard for the selected run | available |
@@ -22,6 +22,16 @@ GROMACS molecular-dynamics simulations. It has five tabs:
   range in `requirements.txt`); **Install all missing** does them together.
 - **GROMACS on this machine**: the detected or saved `gmx`, its version and GPU support. Verify and
   save a different command or executable as the default.
+- **Benchmark this machine**: how fast GROMACS runs here, in ns/day, for each hardware set-up (CPU only;
+  GPU non-bonded with CPU PME; everything on the GPU, with the update step on the GPU when the system
+  allows it) and optional thread counts. Systems: water boxes of ~24k, ~96k and ~384k atoms built
+  locally (OPLS-AA/SPC/E, PME, 2 fs, briefly minimised) and the MPI-NAT benchmarks benchMEM (82k atoms)
+  and benchRIB (2M atoms) downloaded from www.mpinat.mpg.de, widely used to compare hardware. Each run
+  times the second half of the steps (`-resethway`) so start-up and PME tuning are not counted. It
+  refuses to start while another mdrun is running (the numbers would be wrong and that run would slow
+  down) unless confirmed. Results go to the chosen folder: `summary.md`, `results.csv`, `results.png`,
+  `machine.txt` and each run's `bench.log`; the same run can be started from a terminal with
+  `python benchmark.py` (the card shows the exact command; `--help` lists the options).
 - **Force fields**: lists the force fields of that GROMACS and adds the CHARMM36 port for GROMACS
   (MacKerell lab, https://mackerell.umaryland.edu/charmm_ff.shtml#gromacs), which GROMACS does not ship.
   The default is the lab's default, `charmm36-feb2026_cgenff-5.0` (CHARMM36/36m, standard LJ, as
@@ -303,6 +313,8 @@ gromacs_tui_tab.py  GROMACS-TUI tab UI
 tools_tab.py   Tools tab UI (converter, MDP writer, job-script writer)
 ff_convert.py  AMBER / CHARMM / GROMACS conversion with ParmEd
 job_scripts.py Cluster job scripts (SLURM, PBS Pro, Torque, SGE, LSF)
+benchmark.py   GROMACS benchmark of this machine (also a command-line script)
+benchmark_card.py  Home tab benchmark card
 forcefields.py  CHARMM36 port download and installation into a GROMACS
 monitor.py     Repeated observations and live metric coordination
 parser.py      MDP, progress, energy, warning, and status parsing

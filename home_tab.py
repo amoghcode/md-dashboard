@@ -24,6 +24,7 @@ from textual.widgets import (
 )
 
 import forcefields as ffs
+from benchmark_card import BenchmarkCard
 import gromacs_build as gb
 from environment import (
     EnvironmentCheck,
@@ -39,7 +40,7 @@ from environment import (
 from ui_common import ConfirmDialog, status_text
 
 TAB_GUIDE = (
-    ("Home", "Set up this machine: Python packages, download and build GROMACS (CPU or GPU).", "ready"),
+    ("Home", "Set up this machine: Python packages, download and build GROMACS (CPU or GPU), benchmark it.", "ready"),
     ("GROMACS-TUI", "Build a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production) "
                     "or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber), with checks after each step.",
      "ready"),
@@ -212,6 +213,7 @@ class HomePane(Horizontal):
                     yield Button("Verify command", id="verify-gromacs", variant="primary")
                     yield Button("Save as default", id="save-gromacs", disabled=True)
                 yield Static("", id="gromacs-status", classes="status-line")
+            yield BenchmarkCard()
             with Vertical(classes="home-card", id="ff-card") as card:
                 card.border_title = "Force fields"
                 yield Static("Waiting for GROMACS…", id="ff-view")

@@ -16,10 +16,11 @@ from typing import Any, Sequence
 
 MINIMUM_PYTHON = (3, 10)
 DEVELOPMENT_PACKAGES = {"pytest"}
-OPTIONAL_PACKAGES = ("MDAnalysis", "biopython", "pdbfixer", "parmed")
+OPTIONAL_PACKAGES = ("MDAnalysis", "biopython", "pdbfixer", "parmed", "matplotlib")
 OPTIONAL_PURPOSE = {
     "pdbfixer": "GROMACS-TUI 'Fetch': rebuilds missing atoms and loops in PDB structures (installs OpenMM).",
     "parmed": "Tools tab 'Force-field converter': AMBER / CHARMM / GROMACS system conversion.",
+    "matplotlib": "PNG plots: step checks and the Home 'Benchmark this machine' chart.",
 }
 VERSION_PATTERN = re.compile(r"GROMACS version:\s*([^\s]+)", re.IGNORECASE)
 GPU_SUPPORT_PATTERN = re.compile(r"GPU support:\s*([^\r\n]+)", re.IGNORECASE)
@@ -92,7 +93,8 @@ class EnvironmentReport:
 # Hosts the dashboard downloads from: Python packages, GROMACS sources, force-field ports.
 INTERNET_HOSTS = (("pypi.org", "Python packages"), ("manual.gromacs.org", "latest GROMACS version"),
                   ("ftp.gromacs.org", "GROMACS source"), ("mackerell.umaryland.edu", "CHARMM36 force field"),
-                  ("files.rcsb.org", "PDB structures (Fetch)"))
+                  ("files.rcsb.org", "PDB structures (Fetch)"),
+                  ("www.mpinat.mpg.de", "benchmark inputs (benchMEM, benchRIB)"))
 
 
 def _reachable(host: str, timeout: float = 3.0) -> bool:
