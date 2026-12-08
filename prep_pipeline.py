@@ -343,9 +343,13 @@ def topology_molecules(top_file: Path) -> list[tuple[str, int]]:
 def user_path(text: str) -> Path:
     """A path typed by the user. Accepts quotes, ~ and Windows paths (D:\\x -> /mnt/d/x under WSL)."""
     raw = text.strip().strip('"').strip("'")
-    match = re.match(r"^([A-Za-z]):[\\/](.*)$", raw)
+    match = re.match(r"^([A-Za-z]):(?:[\\/](.*))?$", raw)  # D:\x, D:/x or just D:
     if match and Path("/mnt").is_dir():
-        raw = f"/mnt/{match.group(1).lower()}/" + match.group(2).replace("\\", "/")
+        raw = f"/mnt/{match.group(1).lower()}/" + (match.group(2) or "").replace("\\", "/")
+    # WSL mounts drives in lower case: /mnt/D/x -> /mnt/d/x
+    drive = re.match(r"^/mnt/([A-Z])(/.*)?$", raw)
+    if drive and not Path(f"/mnt/{drive.group(1)}").exists() and Path(f"/mnt/{drive.group(1).lower()}").is_dir():
+        raw = f"/mnt/{drive.group(1).lower()}" + (drive.group(2) or "")
     return Path(raw).expanduser()
 
 

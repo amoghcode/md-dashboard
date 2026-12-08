@@ -150,3 +150,9 @@ def test_import_copies_files_and_folders(tmp_path):
     assert pp.import_into(project / "p.pdb", project)[0] == (project / "p.pdb").resolve()  # already inside
     with pytest.raises(ValueError):
         pp.import_into(tmp_path, project)                 # a folder that contains the project
+
+
+@pytest.mark.skipif(not Path("/mnt/c").is_dir(), reason="needs a WSL drive mount")
+def test_user_path_fixes_upper_case_drive_mounts():
+    assert pp.user_path("/mnt/C/Users") == Path("/mnt/c/Users")
+    assert pp.user_path("C:") == Path("/mnt/c")

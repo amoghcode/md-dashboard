@@ -828,7 +828,12 @@ class GromacsPrepPane(Horizontal):
                 created = not folder.exists()
                 folder.mkdir(parents=True, exist_ok=True)
             except OSError as error:
-                self.query_one("#prep-project-status", Static).update(Text(f"Could not create: {error}", style="red"))
+                parent = next((p for p in folder.parents if p.exists()), None)
+                hint = (f"\nYou cannot write in {parent}; choose a folder inside one you own "
+                        "(your home folder or a drive under /mnt/<letter>/).") if isinstance(error, PermissionError) \
+                    and parent else ""
+                self.query_one("#prep-project-status", Static).update(
+                    Text(f"Could not create {folder}: {error.strerror or error}{hint}", style="red"))
                 return
             self._use_workdir(folder, created=created)
             return
