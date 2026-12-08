@@ -389,6 +389,17 @@ def topology_atom_count(top_file: Path) -> int | None:
 RCSB_DOWNLOAD = "https://files.rcsb.org/download/{id}.pdb"
 RCSB_ENTRY = "https://data.rcsb.org/rest/v1/core/entry/{id}"
 WATER_NAMES = {"HOH", "WAT", "SOL", "TIP3", "DOD"}
+SOLVENT_MOLECULES = ("SOL", "TIP3", "TIP4", "TIP5", "SPC", "WAT", "HOH")
+
+
+def water_group(top_file: Path, wanted: str) -> str:
+    """Name genion must replace: `wanted` if the topology has that molecule, otherwise the water
+    molecule solvate added (SOL for most force fields, TIP3 for CHARMM36). Falls back to `wanted`."""
+    molecules = [name for name, _ in topology_molecules(top_file)] if top_file.is_file() else []
+    if wanted in molecules:
+        return wanted
+    waters = [name for name in molecules if name.upper() in SOLVENT_MOLECULES]
+    return waters[-1] if waters else wanted
 # Modified residues stored as HETATM inside protein chains, mapped to the standard residue
 # (atom renames as needed). Removing them would break the chain.
 MODIFIED_RESIDUES = {"MSE": ("MET", {"SE": "SD"})}
@@ -553,6 +564,21 @@ def repair_pdb(path: Path) -> tuple[Path, list[str]]:
     if not notes:
         notes.append("PDBFixer found nothing missing.")
     return out, notes
+
+
+STRUCTURE_SUFFIXES = (".pdb", ".gro", ".ent")
+
+
+def find_structures(folder: Path) -> list[Path]:
+    """Structure files in a folder and its downloads/ subfolder, newest first."""
+    found = [p for base in (folder, folder / "downloads") if base.is_dir()
+             for p in base.iterdir() if p.is_file() and p.suffix.lower() in STRUCTURE_SUFFIXES]
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def looks_ready_made(folder: Path) -> bool:
+    return any(base.is_dir() and (base / "topol.top").is_file() and any(base.glob("step*_input*.gro"))
+               for base in (folder, folder / "gromacs"))
 
 
 # ------------------------------------------------------------------ ready-made systems
@@ -1094,9 +1120,10 @@ class Project:
                 raise ValueError(f"Could not find {s.salt} ion names in the force field "
                                  f"({s.forcefield or 'topology folder'}).")
             neutral = " -neutral" if s.neutralize else ""
+            group = water_group(self.meta / "topol.after-solvate.top", s.solvent_group)
             return [f"cp {META}/topol.after-solvate.top topol.top",
                     f"{g} grompp -f mdp/ions.mdp -c solv.gro -p topol.top -o ions.tpr{maxwarn}",
-                    f"printf '%s\\n' {shlex.quote(s.solvent_group)} | {g} genion -s ions.tpr -o solv_ions.gro "
+                    f"printf '%s\\n' {shlex.quote(group)} | {g} genion -s ions.tpr -o solv_ions.gro "
                     f"-p topol.top -pname {cation} -nname {anion} -conc {s.concentration:g}{neutral}"]
         step = STEP_BY_KEY[key]
         extract = [f"printf '%s\\n\\n' {term} | {g} energy -f {key}.edr -o checks/{key}_{term.lower()}.xvg"
@@ -1320,12 +1347,16 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
             metrics["volume_nm3"] = float(volume[-1])
             add("info", f"Box volume {float(volume[-1]):.1f} nm³.")
     elif key == "solvate":
-        waters = dict(topology_molecules(root / "topol.top")).get(s.solvent_group)
+        group = water_group(root / "topol.top", s.solvent_group)
+        waters = dict(topology_molecules(root / "topol.top")).get(group)
         if waters:
             metrics["waters"] = waters
-            add("ok", f"Added {waters} {s.solvent_group} molecules ({solvent_box(s.water)}).")
+            add("ok", f"Added {waters} {group} molecules ({solvent_box(s.water)}).")
+            if group != s.solvent_group:
+                add("info", f"Water molecules are named {group} in this force field; Ions will use {group} "
+                            f"(not '{s.solvent_group}').")
         else:
-            add("warn", f"No '{s.solvent_group}' entry in [ molecules ]; check the solvent group name.")
+            add("warn", f"No water entry in [ molecules ]; check the solvent group name.")
     elif key == "ions":
         before = re.findall(r"System has non-zero total charge:\s*(-?\d+\.?\d*)", log)
         added = re.search(r"Will try to add (\d+) (\S+) ions and (\d+) (\S+) ions", log)

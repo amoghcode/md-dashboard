@@ -76,6 +76,7 @@ class GromacsPrepPane(Horizontal):
     #prep-prepared-fields, #prep-ready-fields { height: auto; display: none; }
     #prep-ready-structure-fields { height: auto; display: none; }
     #prep-fetch-fields { height: auto; }
+    #prep-found-fields { height: auto; display: none; }
     #prep-fetch-row { height: auto; }
     #prep-fetch-row Input { width: 1fr; }
     #prep-pdbid { max-width: 22; }
@@ -110,6 +111,7 @@ class GromacsPrepPane(Horizontal):
         self.water_options: list[tuple[str, str]] = []
         self.forcefield_dirs: dict[str, Path] = {}
         self.detected: pp.ReadyMade | None = None
+        self.workdir: Path | None = None  # folder created/opened that has no project yet
         self.stop_requested: tuple[str, float] | None = None  # (step, time) of the last Stop press
         self.filling_structures = False
 
@@ -141,8 +143,8 @@ class GromacsPrepPane(Horizontal):
                              classes="field-label")
                 yield Input(placeholder="/path/to/my_protein_md", id="prep-folder")
                 with Horizontal(classes="prep-actions"):
-                    yield Button("Open", id="prep-open", variant="primary")
                     yield Button("Create project", id="prep-create", variant="success")
+                    yield Button("Open", id="prep-open", variant="primary")
                     yield Button("Close", id="prep-close", disabled=True)
                     yield Button("Start over", id="prep-reset", variant="warning", disabled=True)
                 yield Static("", id="prep-project-status", classes="status-line")
@@ -165,6 +167,9 @@ class GromacsPrepPane(Horizontal):
                 with Vertical(id="prep-structure-fields"):
                     yield Static("Structure file (.pdb or .gro)", classes="field-label")
                     yield Input(placeholder="/path/to/protein.pdb", id="prep-structure")
+                    with Vertical(id="prep-found-fields"):
+                        yield Static("Structures found in the project folder", classes="field-label")
+                        yield Select([], id="prep-found", prompt="Choose a structure")
                     with Vertical(id="prep-fetch-fields"):
                         yield Static("…or fetch it from the Protein Data Bank (saved in <project folder>/downloads)",
                                      classes="field-label")
@@ -215,8 +220,11 @@ class GromacsPrepPane(Horizontal):
                         yield Input("10", id="prep-md")
                         yield Static("dt (fs)")
                         yield Input("2", id="prep-dt")
-                        yield Static("Water group")
-                        yield Input("SOL", id="prep-solgroup")
+                        yield Static("Water name (genion)")
+                        yield Input("SOL", id="prep-solgroup",
+                                    tooltip="Molecule name of the water in topol.top, which genion replaces with "
+                                            "ions: SOL for most force fields, TIP3 for CHARMM36. Not the water "
+                                            "model. If it is wrong, the name solvate wrote is used.")
                     yield Checkbox("Neutralise the net charge with counter-ions", value=True, id="prep-neutral")
                 with Grid(classes="prep-grid", id="prep-run-grid"):
                     yield Static("Run on")
@@ -589,16 +597,64 @@ class GromacsPrepPane(Horizontal):
         if folder := self._folder():
             self._open_project(folder)
 
+    @on(Select.Changed, "#prep-found")
+    def _found_changed(self, event: Select.Changed) -> None:
+        if isinstance(event.value, str) and not self.project:
+            self.query_one("#prep-structure", Input).value = event.value
+
+    def _show_found(self, folder: Path) -> str:
+        """Look for structures in a folder without a project; fill in Structure or offer a choice.
+        Returns a status line."""
+        found = pp.find_structures(folder)
+        fields = self.query_one("#prep-found-fields")
+        fields.display = len(found) > 1
+        if pp.looks_ready_made(folder):
+            return (f"{folder.name} looks like a CHARMM-GUI system. To run it, choose 'Ready-made system "
+                    "folder' and enter it as the source; the project itself needs a separate folder.")
+        if not found:
+            return "No .pdb or .gro file here yet: Fetch one from the PDB or enter a structure path."
+        if self._mode() == "readymade":
+            self.query_one("#prep-mode-pdb", RadioButton).value = True
+        if len(found) == 1:
+            self.query_one("#prep-structure", Input).value = str(found[0])
+            return f"Found {found[0].name}; it is set as the structure. Check the settings, then Set up project."
+        self.query_one("#prep-found", Select).set_options([(str(p.relative_to(folder)), str(p)) for p in found])
+        return f"Found {len(found)} structures: choose one under Structure, then Set up project."
+
+    def _use_workdir(self, folder: Path, created: bool) -> None:
+        """A folder is open but has no project yet: the form is unlocked and Create sets it up."""
+        self.workdir = folder
+        save_user_setting("last_project_folder", str(folder))
+        create = self.query_one("#prep-create", Button)
+        create.label, create.disabled = "Set up project", False
+        self.query_one("#prep-close", Button).disabled = False
+        status = Text(("Created " if created else "Opened ") + str(folder), style="green")
+        status.append("\n" + self._show_found(folder), style="yellow")
+        self.query_one("#prep-project-status", Static).update(status)
+
+    def _clear_inputs(self) -> None:
+        """Blank every path and fetch field and return to the default starting point."""
+        for widget_id in ("#prep-structure", "#prep-topology", "#prep-source", "#prep-pdbid", "#prep-chains"):
+            self.query_one(widget_id, Input).value = ""
+        for widget_id in ("#prep-fetch-status", "#prep-detect"):
+            self.query_one(widget_id, Static).update("")
+        self.query_one("#prep-found-fields").display = False
+        self.query_one("#prep-ready-structure-fields").display = False
+        self.detected = None
+        self.query_one("#prep-mode-pdb", RadioButton).value = True
+
     def _close_project(self, message: str = "") -> None:
         """Leave the open project (its runs keep going) and unlock the form for a new set-up."""
         self.project = None
+        self.workdir = None
         self.run_all = False
         self.stop_requested = None
         self.monitor, self.monitor_key = None, ""
         self.mdp_loaded_for, self.mdp_dirty = "", False
         self.log_key, self.log_offset = "", 0
         self._lock_inputs(False)
-        self.query_one("#prep-create", Button).disabled = False
+        create = self.query_one("#prep-create", Button)
+        create.label, create.disabled = "Create project", False
         self.query_one("#prep-save", Button).disabled = True
         self.query_one("#prep-close", Button).disabled = True
         self.query_one("#prep-reset", Button).disabled = True
@@ -628,9 +684,15 @@ class GromacsPrepPane(Horizontal):
             except (OSError, ValueError) as error:
                 self.app.notify(str(error), severity="error")
                 return
-            self._close_project(
-                "Set up again: choose the starting point and structure, then press Create project. "
-                + (f"Old step states archived in {pp.META}/{archive.name}." if archive else ""))
+            folder = self.project.root
+            self._close_project()
+            self._clear_inputs()
+            self._preview_steps()
+            self._use_workdir(folder, created=False)
+            self.query_one("#prep-project-status", Static).update(Text(
+                f"Started over in {folder}. Choose a starting point and structure (or Fetch one), then press "
+                "Set up project." + (f"\nOld step states archived in {pp.META}/{archive.name}." if archive else ""),
+                style="yellow"))
 
         self.app.push_screen(ConfirmDialog(
             f"Start over in {project.root}?\n\nThe step states and settings are reset so you can choose a "
@@ -642,9 +704,11 @@ class GromacsPrepPane(Horizontal):
         if self.project and project.root != self.project.root:
             self._close_project()  # switching folders: forget the previous project in the UI
         if not project.exists():
-            self.query_one("#prep-project-status", Static).update(
-                Text("No project in that folder yet. Fill in the starting point and press Create project.",
-                     style="yellow"))
+            if folder.is_dir():
+                self._use_workdir(folder, created=False)
+            else:
+                self.query_one("#prep-project-status", Static).update(
+                    Text(f"{folder} does not exist. Press Create project to make it.", style="yellow"))
             return
         try:
             project.load()
@@ -652,6 +716,8 @@ class GromacsPrepPane(Horizontal):
             self.query_one("#prep-project-status", Static).update(Text(f"Could not open: {error}", style="red"))
             return
         self.project = project
+        self.workdir = None
+        self.query_one("#prep-found-fields").display = False
         project.refresh()
         self._fill_form(project.settings)
         self._mode_changed()
@@ -661,7 +727,8 @@ class GromacsPrepPane(Horizontal):
             opened.append(f"\n{project.settings.layout} system · {project.settings.forcefield}", style="dim")
         self.query_one("#prep-project-status", Static).update(opened)
         self.query_one("#prep-save", Button).disabled = False
-        self.query_one("#prep-create", Button).disabled = True
+        create = self.query_one("#prep-create", Button)
+        create.label, create.disabled = "Create project", True
         self.query_one("#prep-close", Button).disabled = False
         self.query_one("#prep-reset", Button).disabled = False
         self.selected = project.running_step() or project.next_step() or project.step_keys[-1]
@@ -679,6 +746,15 @@ class GromacsPrepPane(Horizontal):
         if pp.Project(folder).exists():
             self._open_project(folder)
             return
+        if self.workdir is None or self.workdir.resolve() != folder.resolve():
+            try:
+                created = not folder.exists()
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                self.query_one("#prep-project-status", Static).update(Text(f"Could not create: {error}", style="red"))
+                return
+            self._use_workdir(folder, created=created)
+            return
         try:
             settings = self._form_settings()
         except ValueError as error:
@@ -695,6 +771,7 @@ class GromacsPrepPane(Horizontal):
         def go(ok: bool | None) -> None:
             if not ok:
                 return
+            self.workdir = None
             project = pp.Project(folder)
             try:
                 done = project.create(settings)
@@ -987,7 +1064,7 @@ class GromacsPrepPane(Horizontal):
             "prep-open": lambda: self._folder() and self._open_project(self._folder()),
             "prep-create": self._create_project,
             "prep-fetch": self._fetch,
-            "prep-close": lambda: self._close_project("Project closed. Its running steps (if any) continue."),
+            "prep-close": lambda: self._close_project("Closed. Steps still running (if any) carry on."),
             "prep-reset": self._start_over,
             "prep-save": self._save_settings,
             "prep-run": self._run_selected,

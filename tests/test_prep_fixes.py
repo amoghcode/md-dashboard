@@ -112,3 +112,23 @@ def test_force_stop_kills_a_step_that_ignores_sigterm(tmp_path):
     time.sleep(1)
     project.refresh()
     assert not project._alive("topology") and project.records["topology"].status != "running"
+
+
+def test_genion_uses_the_water_name_solvate_wrote(tmp_path):
+    top = tmp_path / "topol.top"
+    top.write_text("[ system ]\nx\n[ molecules ]\nProtein_chain_A 1\nSOL 3000\n")
+    assert pp.water_group(top, "TIP3P") == "SOL"      # water model typed instead of the molecule name
+    assert pp.water_group(top, "SOL") == "SOL"
+    top.write_text("[ system ]\nx\n[ molecules ]\nPROA 1\nTIP3 3000\nSOD 5\n")
+    assert pp.water_group(top, "SOL") == "TIP3"       # CHARMM36 names its water TIP3
+    assert pp.water_group(tmp_path / "missing.top", "SOL") == "SOL"
+
+
+def test_find_structures_and_ready_made_folders(tmp_path):
+    (tmp_path / "downloads").mkdir()
+    (tmp_path / "a.pdb").write_text("END\n")
+    (tmp_path / "downloads" / "b.gro").write_text("x\n")
+    (tmp_path / "notes.txt").write_text("x\n")
+    assert sorted(p.name for p in pp.find_structures(tmp_path)) == ["a.pdb", "b.gro"]
+    assert not pp.looks_ready_made(tmp_path)
+    assert pp.looks_ready_made(_charmm_folder(tmp_path))
