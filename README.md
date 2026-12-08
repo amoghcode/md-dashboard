@@ -1,7 +1,8 @@
 # MD Dashboard Prototype
 
 A Textual terminal prototype for setting up, running, monitoring and analysing
-GROMACS molecular-dynamics simulations. It has five tabs:
+GROMACS molecular-dynamics simulations. A step-by-step tutorial for the whole tool is in
+`readme.txt`. It has five tabs:
 
 | Tab | Purpose | State |
 | --- | --- | --- |
