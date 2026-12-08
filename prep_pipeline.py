@@ -99,6 +99,7 @@ class Settings:
     npt_ps: float = 100.0
     md_ns: float = 10.0
     device: str = "auto"              # auto | cpu | gpu
+    threads: str = "auto"             # CPU threads for mdrun: auto | N | RxT (thread-MPI ranks x OpenMP)
     maxwarn: int = 0
     seed: int = field(default_factory=lambda: random.randint(1, 2**31 - 1))
     # Ready-made systems (CHARMM-GUI or the md-dashboard layout): run their own MDPs in order.
@@ -118,6 +119,19 @@ class Settings:
         """Salts in the order genion adds them: extra salts first, the main (neutralising) salt last."""
         extra = [(str(name), float(conc)) for name, conc in self.extra_salts if float(conc) > 0]
         return extra + [(self.salt, float(self.concentration))]
+
+
+def thread_flags(threads: str) -> str:
+    """mdrun options for a CPU-threads setting: auto (mdrun decides), N (one rank, N OpenMP threads) or
+    RxT (R thread-MPI ranks with T threads each)."""
+    text = (threads or "auto").strip().lower().replace("×", "x")
+    if text == "auto":
+        return ""
+    match = re.fullmatch(r"(?:(\d+)x)?(\d+)", text)
+    if not match or int(match.group(2)) < 1 or (match.group(1) and int(match.group(1)) < 1):
+        raise ValueError(f"CPU threads '{threads}': use auto, a number (8) or ranks x threads (2x8).")
+    ranks = int(match.group(1) or 1)
+    return f" -ntmpi {ranks} -ntomp {int(match.group(2))} -pin on"
 
 
 def forcefield_family(name: str) -> str:
@@ -1168,8 +1182,9 @@ class Project:
         maxwarn = f" -maxwarn {int(s.maxwarn)}" if s.maxwarn else ""
         gpu = {"auto": "", "cpu": " -nb cpu -pme cpu -bonded cpu",
                "gpu": " -nb gpu -pme gpu -bonded gpu"}.get(s.device, "")
+        cpu_threads = thread_flags(s.threads)
         if s.mode == "readymade":
-            return self._ready_made_commands(key, g, maxwarn, gpu, resume)
+            return self._ready_made_commands(key, g, maxwarn, gpu, resume, cpu_threads)
         if key == "topology":
             source = next(self.root.glob("input.*"), None)
             if not source:
@@ -1211,14 +1226,14 @@ class Project:
         extract = [f"printf '%s\\n\\n' {term} | {g} energy -f {key}.edr -o checks/{key}_{term.lower()}.xvg"
                    for term in self.energy_terms(key)]
         if resume:
-            return [f"{g} mdrun -deffnm {key} -cpi {key}.cpt{gpu}", *extract]
+            return [f"{g} mdrun -deffnm {key} -cpi {key}.cpt{gpu}{cpu_threads}", *extract]
         coordinates = INPUT_COORDINATES[key]
         grompp = f"{g} grompp -f mdp/{step.mdp}.mdp -c {coordinates} -p topol.top -o {key}.tpr{maxwarn}"
         if key in ("nvt", "npt"):
             grompp += f" -r {coordinates}"
         if key in ("npt", "md"):
             grompp += f" -t {INPUT_COORDINATES[key].replace('.gro', '.cpt')}"
-        mdrun = f"{g} mdrun -deffnm {key}{'' if key == 'em' else gpu}"
+        mdrun = f"{g} mdrun -deffnm {key}{'' if key == 'em' else gpu}{cpu_threads}"
         return [grompp, mdrun, *extract]
 
     def energy_terms(self, key: str) -> list[str]:
@@ -1233,13 +1248,14 @@ class Project:
         terms = ["Temperature"] + (["Pressure", "Density"] if pressure else [])
         return terms + (["Potential"] if step.kind == "prod" else [])
 
-    def _ready_made_commands(self, key: str, g: str, maxwarn: str, gpu: str, resume: bool) -> list[str]:
+    def _ready_made_commands(self, key: str, g: str, maxwarn: str, gpu: str, resume: bool,
+                             cpu_threads: str = "") -> list[str]:
         """The CHARMM-GUI README's commands for one stage, plus -t from the previous checkpoint."""
         stage = next(d for d in self.settings.stages if d["key"] == key)
         q = shlex.quote
         extract = [f"printf '%s\\n\\n' {term} | {g} energy -f {q(key)}.edr -o checks/{q(key)}_{term.lower()}.xvg"
                    for term in self.energy_terms(key)]
-        mdrun_flags = "" if stage["kind"] == "em" else gpu
+        mdrun_flags = ("" if stage["kind"] == "em" else gpu) + cpu_threads
         if resume:
             return [f"{g} mdrun -deffnm {q(key)} -cpi {q(key)}.cpt{mdrun_flags}", *extract]
         grompp = f"{g} grompp -f mdp/{q(key)}.mdp -c {q(stage['coords'])} -p topol.top -o {q(key)}.tpr"

@@ -32,6 +32,30 @@ GROMACS molecular-dynamics simulations. It has five tabs:
   down) unless confirmed. Results go to the chosen folder: `summary.md`, `results.csv`, `results.png`,
   `machine.txt` and each run's `bench.log`; the same run can be started from a terminal with
   `python benchmark.py` (the card shows the exact command; `--help` lists the options).
+  - **CPU threads**: the benchmark tries 1, 2, 4 … up to all logical CPUs (plus the physical-core count)
+    for every set-up, and for CPU-only runs can also split all threads into thread-MPI ranks
+    (2×8, 4×4 …). It reports the fastest set-up and the smallest one within 5 % of it (fewer threads
+    for nearly the same speed leaves cores free), with `threads.csv`, `threads.png` (speed against
+    threads) and `recommended.json`. **Use for GROMACS-TUI runs** saves the recommendation: new
+    GROMACS-TUI projects start with it in card 5 · *CPU threads* (`auto`, `8`, or `2x8` for ranks ×
+    threads), passed to mdrun as `-ntmpi/-ntomp -pin on`.
+  - **Your own system**: give a `.tpr` built from your production `.mdp` (`--tpr name=file.tpr`), e.g.
+    `gmx grompp -f step7_production.mdp -c step6.6_equilibration.gro -t step6.6_equilibration.cpt -p topol.top -n index.ndx -o bench.tpr`.
+    Settings that change speed (cut-offs, constraints, time step, size) are then exactly those of your runs.
+  - **Repeats** (`--repeats 3`): each set-up is run several times and reported as mean ± SD. Repeats are
+    interleaved (every set-up once, then every set-up again, each round starting at a different
+    set-up), so a machine that warms up and slows down
+    affects all set-ups alike. Differences smaller than the SD are noise.
+  - **Heat**: GPU temperature and clock are recorded for every run. If the clock varies by more than 20 %
+    between set-ups the summary warns that heat, not the set-up, explains part of the difference.
+    `--cool-down 65` waits before each run until the GPU is at 65 °C (peak speed); without it, after a
+    warm-up, runs are compared at the temperature long production runs reach.
+  - **Sustained run** (`--sustained 10`): afterwards the recommended set-up runs 10 minutes, logging speed,
+    GPU temperature, clock and power every 30 s (`sustained.csv`, `sustained.png`). Laptops often settle
+    well below their short-run speed; plan production with the sustained value.
+  - **PME tuning** (`--no-tune-pme`): mdrun balances PME against the non-bonded work at start-up. On a GPU
+    that is slowing down when hot, the balance can settle on a long cut-off that stays slow; compare runs
+    with and without tuning.
 - **Force fields**: lists the force fields of that GROMACS and adds the CHARMM36 port for GROMACS
   (MacKerell lab, https://mackerell.umaryland.edu/charmm_ff.shtml#gromacs), which GROMACS does not ship.
   The default is the lab's default, `charmm36-feb2026_cgenff-5.0` (CHARMM36/36m, standard LJ, as

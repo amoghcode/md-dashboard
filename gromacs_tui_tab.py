@@ -270,6 +270,11 @@ class GromacsPrepPane(Horizontal):
                                  value="auto", allow_blank=False, id="prep-device")
                     yield Static("Max warns")
                     yield Input("0", id="prep-maxwarn")
+                    yield Static("CPU threads")
+                    yield Input("auto", id="prep-threads",
+                                tooltip="auto: mdrun decides. 8: one rank with 8 threads. 2x8: 2 thread-MPI ranks "
+                                        "with 8 threads each. The Home benchmark finds the best value.")
+                yield Static("", id="prep-threads-hint", classes="status-line")
                 yield Static(BUILD_NOTE, classes="status-line", id="prep-settings-note")
             with Vertical(classes="prep-card step-card", id="prep-card-save") as card:
                 card.border_title = "6 · Save"
@@ -523,6 +528,29 @@ class GromacsPrepPane(Horizontal):
         if not self.project:
             self._preview_steps()
 
+    def _benchmark_threads(self) -> dict:
+        saved = environment.load_settings().get("mdrun_threads")
+        return saved if isinstance(saved, dict) else {}
+
+    def _suggest_threads(self, fill: bool = False) -> None:
+        """Show (and for a new set-up, fill in) the CPU threads the Home benchmark found best."""
+        rec = self._benchmark_threads()
+        hint = self.query_one("#prep-threads-hint", Static)
+        if not rec:
+            hint.update(Text("CPU threads: run the benchmark on the Home tab to find the best value.", style="dim"))
+            return
+        device = str(self.query_one("#prep-device", Select).value)
+        choice = rec.get("cpu") if device == "cpu" else rec.get("gpu") or rec.get("cpu")
+        parts = [f"{k.upper()} {v['setting']} ({v['ns_per_day']} ns/day)" for k, v in rec.items()]
+        hint.update(Text("Benchmark suggests " + ", ".join(parts) + ".", style="dim"))
+        threads = self.query_one("#prep-threads", Input)
+        if fill and choice and not (self.project and self.project.settings.configured):
+            threads.value = choice["setting"]
+
+    @on(Select.Changed, "#prep-device")
+    def _device_changed(self) -> None:
+        self._suggest_threads(fill=True)
+
     def _set_stage(self) -> None:
         """Unlock the cards in order: folder → input files → settings (only once the project exists)."""
         project, folder_open = self.project, bool(self.workdir or self.project)
@@ -530,6 +558,8 @@ class GromacsPrepPane(Horizontal):
         self.query_one("#prep-setup", Button).disabled = not self.workdir or bool(project)
         for card in ("#prep-card-ff", "#prep-card-solvent", "#prep-card-params", "#prep-card-save"):
             self.query_one(card).disabled = not project
+        self._suggest_threads(fill=bool(project) and not project.settings.configured
+                              and self.query_one("#prep-threads", Input).value.strip() in ("", "auto"))
         self.query_one("#prep-save", Button).disabled = not project
         self._update_ready()
 
@@ -687,6 +717,8 @@ class GromacsPrepPane(Horizontal):
                 s.structure = str(self.detected.structure)
         s.device = str(self.query_one("#prep-device", Select).value)
         s.maxwarn = int(self._number("#prep-maxwarn", "Allowed warnings", cast=int, minimum=0))
+        s.threads = self.query_one("#prep-threads", Input).value.strip() or "auto"
+        pp.thread_flags(s.threads)  # raises ValueError with a readable message
         if s.mode == "readymade":
             return s  # the system's own MDPs and force field are used
         forcefield = self.query_one("#prep-ff", Select).value
@@ -740,6 +772,7 @@ class GromacsPrepPane(Horizontal):
             self._add_salt_row(name, float(molar))
         self.query_one("#prep-neutral", Checkbox).value = s.neutralize
         self.query_one("#prep-device", Select).value = s.device
+        self.query_one("#prep-threads", Input).value = s.threads
         for widget_id, value in (("#prep-boxd", s.box_distance), ("#prep-conc", s.concentration),
                                  ("#prep-temp", s.temperature), ("#prep-press", s.pressure),
                                  ("#prep-nvt", s.nvt_ps), ("#prep-npt", s.npt_ps), ("#prep-md", s.md_ns),
@@ -817,6 +850,7 @@ class GromacsPrepPane(Horizontal):
             row.remove()
         self.query_one("#prep-salt", Select).value = "NaCl"
         self.query_one("#prep-conc", Input).value = "0.15"
+        self.query_one("#prep-threads", Input).value = "auto"
 
     def _close_project(self, message: str = "") -> None:
         """Leave the open project (its runs keep going) and unlock the form for a new set-up."""

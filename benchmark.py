@@ -7,8 +7,10 @@ and benchRIB (2M atoms) that are widely used to compare hardware (Kutzner et al.
     python benchmark.py                      # standard set, all modes the machine supports
     python benchmark.py --preset quick
     python benchmark.py --systems water-96k,benchMEM --modes gpu-all --threads 4,8,16
+    python benchmark.py --threads scan --rank-scan   # find the best number of CPU threads (and ranks)
 
-Writes results.csv, results.png (if matplotlib is installed), machine.txt and summary.md to --out.
+Writes results.csv, results.png (if matplotlib is installed), machine.txt and summary.md to --out;
+with a thread scan also threads.csv, threads.png and recommended.json (the CPU set-up to use).
 """
 from __future__ import annotations
 
@@ -35,7 +37,7 @@ WATER_DENSITY = 33.4  # water molecules per nm^3 at 300 K
 class System:
     key: str
     title: str
-    kind: str            # water | download
+    kind: str            # water | download | file
     edge_nm: float = 0.0
     url: str = ""
     tpr: str = ""
@@ -114,7 +116,8 @@ class Result:
     title: str
     mode: str
     mode_title: str
-    threads: str
+    threads: str                 # total CPU threads, or auto
+    ranks: int = 1               # thread-MPI ranks (threads are split evenly over them)
     atoms: int | None = None
     nsteps: int = 0
     ns_per_day: float | None = None
@@ -122,6 +125,11 @@ class Result:
     ms_per_step: float | None = None
     matom_steps_per_s: float | None = None
     wall_s: float | None = None
+    repeats: int = 0             # successful repeats behind ns_per_day (their mean)
+    sd: float | None = None      # standard deviation of ns/day over the repeats
+    samples: str = ""            # each repeat's ns/day
+    gpu_temp_c: float | None = None       # mean GPU temperature while timed (all repeats)
+    gpu_clock_mhz: float | None = None    # mean GPU SM clock while timed: a low value means heat throttling
     status: str = "pending"      # ok | failed | skipped
     note: str = ""
 
@@ -213,6 +221,11 @@ def prepare(system: System, inputs: Path, gmx: list[str], env: dict[str, str], d
     folder = inputs / system.key
     folder.mkdir(parents=True, exist_ok=True)
     tpr = folder / "bench.tpr"
+    if system.kind == "file":
+        source = Path(system.tpr)
+        if not source.is_file():
+            raise RuntimeError(f"{source} not found.")
+        return source
     if tpr.is_file():
         return tpr
     if system.kind == "download":
@@ -267,34 +280,67 @@ def parse_log(log: str) -> dict:
     return found
 
 
+def thread_ladder(logical: int, physical: int | None = None) -> list[int]:
+    """Thread counts to try: 1, 2, 4, 8 … up to all logical CPUs, plus the physical-core count."""
+    counts, n = {logical}, 1
+    while n < logical:
+        counts.add(n)
+        n *= 2
+    if physical and physical <= logical:
+        counts.add(physical)
+    return sorted(counts)
+
+
+def rank_splits(total: int) -> list[int]:
+    """Thread-MPI rank counts that divide `total` threads evenly (2, 4, 8 … ranks)."""
+    return [r for r in (2 ** k for k in range(1, 8)) if r <= total and total % r == 0]
+
+
+def thread_flags(ranks: int, threads: str) -> list[str]:
+    if threads == "auto":
+        return []
+    return ["-ntmpi", str(ranks), "-ntomp", str(int(threads) // ranks)]
+
+
 def mdrun_command(gmx: list[str], tpr: Path, deffnm: str, mode: str, threads: str, nsteps: int,
-                  tune_pme: bool = True) -> list[str]:
+                  tune_pme: bool = True, ranks: int = 1) -> list[str]:
     command = [*gmx, "mdrun", "-s", str(tpr), "-deffnm", deffnm, "-nsteps", str(nsteps), "-resethway",
                "-noconfout", "-pin", "on", *MODES[mode][1]]
     if mode != "cpu":
         command += ["-ntmpi", "1"] + (["-ntomp", threads] if threads != "auto" else [])
-    elif threads != "auto":
-        command += ["-nt", threads]
+    else:
+        command += thread_flags(ranks, threads)
     if not tune_pme:
         command.append("-notunepme")
     return command
 
 
 def run_one(result: Result, tpr: Path, runs: Path, gmx: list[str], env: dict[str, str], nsteps: int,
-            timeout: int) -> None:
-    folder = runs / f"{result.system}_{result.mode}_t{result.threads}"
+            timeout: int, suffix: str = "", tune_pme: bool | None = None) -> bool:
+    """One mdrun. Returns whether PME tuning was on; tune_pme fixes it (repeats copy the first run's)."""
+    folder = runs / f"{result.system}_{result.mode}_r{result.ranks}_t{result.threads}{suffix}"
     folder.mkdir(parents=True, exist_ok=True)
-    attempts = [(nsteps, True), (nsteps * 2, True), (nsteps * 2, False)]
+    # PME tuning must settle before the halfway reset. Runs with PME on the GPU are fast, so they get a
+    # longer second try; with PME on the CPU a longer run is costly, so tuning is switched off instead.
+    pme_on_gpu = result.mode == "gpu-all"
+    if tune_pme is not None:
+        attempts = [(nsteps, tune_pme)] + ([(nsteps, False)] if tune_pme else [])
+    else:
+        attempts = [(nsteps, True), (nsteps * 2, True), (nsteps * 2, False)] if pme_on_gpu else \
+            [(nsteps, True), (nsteps, False)]
     for steps, tune in attempts:
-        command = mdrun_command(gmx, tpr, "bench", result.mode, result.threads, steps, tune)
+        command = mdrun_command(gmx, tpr, "bench", result.mode, result.threads, steps, tune, result.ranks)
         (folder / "command.txt").write_text(" ".join(command) + "\n")
         start = time.time()
+        watch = GpuWatch()
         try:
             proc = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True, timeout=timeout,
                                   errors="replace")
         except subprocess.TimeoutExpired:
+            watch.stop()
             result.status, result.note = "failed", f"took longer than {timeout} s; use fewer steps"
-            return
+            return tune
+        result.gpu_temp_c, result.gpu_clock_mhz = watch.stop()
         result.wall_s = round(time.time() - start, 1)
         (folder / "mdrun.out").write_text(proc.stdout + proc.stderr)
         output = proc.stdout + proc.stderr
@@ -313,18 +359,331 @@ def run_one(result: Result, tpr: Path, runs: Path, gmx: list[str], env: dict[str
             result.note = ", ".join(notes) if result.status == "ok" else "no Performance line in the log"
             for name in ("bench.trr", "bench.edr", "bench.xtc", "bench.cpt", "bench_prev.cpt"):
                 (folder / name).unlink(missing_ok=True)  # keep only the log
-            return
+            return tune
         if "PME tuning was still active" in output:
             continue  # run longer, then without tuning
         error = re.search(r"(?:Fatal error|Inconsistency in user input):\s*\n(.+?)(?:\n\n|For more information)",
                           output, re.S)
         result.status = "failed"
         result.note = " ".join((error.group(1) if error else output.strip().splitlines()[-1]).split())[:240]
-        return
+        return tune
     result.status, result.note = "failed", "PME tuning did not settle; try more steps"
+    return False
+
+
+def finalise(result: Result, samples: list[Result]) -> None:
+    """Fold the repeats of one set-up into `result`: ns/day is their mean, sd their spread."""
+    last = samples[-1]
+    for key in ("atoms", "nsteps", "hours_per_ns", "matom_steps_per_s", "note", "status"):
+        setattr(result, key, getattr(last, key))
+    speeds = [t.ns_per_day for t in samples]
+    mean = sum(speeds) / len(speeds)
+    result.ns_per_day = round(mean, 3)
+    result.repeats = len(speeds)
+    result.samples = ";".join(f"{v:g}" for v in speeds)
+    result.sd = round((sum((v - mean) ** 2 for v in speeds) / (len(speeds) - 1)) ** 0.5, 3) if len(speeds) > 1 else None
+    result.ms_per_step = round(sum(t.ms_per_step or 0 for t in samples) / len(samples), 4)
+    result.wall_s = round(sum(t.wall_s or 0 for t in samples), 1)
+    for key in ("gpu_temp_c", "gpu_clock_mhz"):
+        values = [getattr(t, key) for t in samples if getattr(t, key) is not None]
+        setattr(result, key, round(sum(values) / len(values), 1) if values else None)
+
+
+class GpuWatch:
+    """Samples GPU temperature and clock every few seconds while a run is going."""
+
+    def __init__(self, every: float = 3.0) -> None:
+        import threading
+        self.values: list[dict] = []
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._loop, args=(every,), daemon=True)
+        self.thread.start()
+
+    def _loop(self, every: float) -> None:
+        while not self.done.wait(every):
+            sample = gpu_sample()
+            if sample:
+                self.values.append(sample)
+
+    def stop(self) -> tuple[float | None, float | None]:
+        self.done.set()
+        self.thread.join(timeout=15)
+        values = self.values[len(self.values) // 2:]  # the timed second half (-resethway)
+        if not values:
+            return None, None
+        return (round(sum(v["gpu_temp_c"] for v in values) / len(values), 1),
+                round(sum(v["gpu_sm_clock_mhz"] for v in values) / len(values)))
+
+
+def cool_down(limit: float, stop: dict, longest: float = 600) -> None:
+    """Wait until the GPU is at or below `limit` °C so each run starts from the same temperature."""
+    if limit <= 0:
+        return
+    first = gpu_sample()
+    if not first or first["gpu_temp_c"] <= limit:
+        return
+    say(f"    cooling down: GPU {first['gpu_temp_c']:.0f} °C, waiting for {limit:.0f} °C")
+    start = time.time()
+    while time.time() - start < longest and not stop.get("now"):
+        time.sleep(5)
+        sample = gpu_sample()
+        if not sample or sample["gpu_temp_c"] <= limit:
+            return
+    say(f"    still above {limit:.0f} °C after {longest / 60:.0f} min; running anyway")
+
+
+# ---------------------------------------------------------------------------- sustained check
+
+def gpu_sample() -> dict:
+    try:
+        line = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu,clocks.sm,power.draw",
+                               "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                              timeout=10).stdout.splitlines()[0]
+        temp, clock, power = (part.strip() for part in line.split(","))
+        return {"gpu_temp_c": float(temp), "gpu_sm_clock_mhz": float(clock), "gpu_power_w": float(power)}
+    except (OSError, IndexError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def sustained(result: Result, tpr: Path, out: Path, gmx: list[str], env: dict[str, str], minutes: float,
+              interval: float = 30.0) -> dict:
+    """Run the chosen set-up for `minutes` and record speed, GPU temperature and clock every `interval` s.
+    A laptop that heats up and lowers its clocks shows a falling speed here that a short run cannot."""
+    folder = out / "sustained"
+    folder.mkdir(parents=True, exist_ok=True)
+    command = mdrun_command(gmx, tpr, "sustained", result.mode, result.threads, -1, True, result.ranks)
+    command = [c for c in command if c != "-resethway"] + ["-maxh", f"{minutes / 60:.4f}", "-v"]
+    (folder / "command.txt").write_text(" ".join(command) + "\n")
+    # dt from the short runs: ns/day and ms/step give it without reading the .tpr
+    dt_fs = result.ns_per_day * 1e6 * result.ms_per_step / 86400e3 if result.ms_per_step else 2.0
+    proc = subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            text=True, errors="replace", bufsize=1)
+    import threading
+    latest = {"step": 0}
+
+    def read() -> None:
+        buffer = ""
+        while True:
+            chunk = proc.stderr.read(256)
+            if not chunk:
+                break
+            buffer = (buffer + chunk)[-4096:]
+            found = re.findall(r"step (\d+)", buffer)
+            if found:
+                latest["step"] = int(found[-1])
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    start = time.time()
+    points: list[dict] = []
+    last_t, last_step = start, 0
+    while proc.poll() is None:
+        time.sleep(1)
+        now = time.time()
+        if now - last_t < interval:
+            continue
+        step = latest["step"]
+        speed = (step - last_step) * dt_fs * 1e-6 / ((now - last_t) / 86400) if step > last_step else None
+        point = {"minute": round((now - start) / 60, 2), "ns_per_day": round(speed, 2) if speed else None,
+                 **gpu_sample()}
+        points.append(point)
+        say(f"    {point['minute']:5.1f} min: " + (f"{speed:.1f} ns/day" if speed else "starting")
+            + (f" · GPU {point['gpu_temp_c']:.0f} °C, {point['gpu_sm_clock_mhz']:.0f} MHz, "
+               f"{point['gpu_power_w']:.0f} W" if "gpu_temp_c" in point else ""))
+        last_t, last_step = now, step
+    reader.join(timeout=5)
+    for name in ("sustained.trr", "sustained.edr", "sustained.xtc", "sustained.cpt", "sustained_prev.cpt",
+                 "sustained.gro"):
+        (folder / name).unlink(missing_ok=True)
+    measured = [p for p in points[1:] if p["ns_per_day"]]  # the first interval includes start-up and tuning
+    summary: dict = {"system": result.system, "mode": result.mode, "cpu": cpu_label(result), "minutes": minutes,
+                     "short_run_ns_per_day": result.ns_per_day, "short_run_sd": result.sd}
+    if len(measured) >= 2:
+        k = max(1, len(measured) // 4)
+        early = sum(p["ns_per_day"] for p in measured[:k]) / k
+        late = sum(p["ns_per_day"] for p in measured[-k:]) / k
+        summary.update(early_ns_per_day=round(early, 1), late_ns_per_day=round(late, 1),
+                       change_percent=round(100 * (late - early) / early, 1),
+                       vs_short_run_percent=round(100 * (late - result.ns_per_day) / result.ns_per_day, 1))
+        temps = [p["gpu_temp_c"] for p in measured if "gpu_temp_c" in p]
+        clocks = [p["gpu_sm_clock_mhz"] for p in measured if "gpu_sm_clock_mhz" in p]
+        if temps:
+            summary.update(gpu_temp_max_c=max(temps), gpu_clock_early_mhz=clocks[0], gpu_clock_late_mhz=clocks[-1])
+    with open(out / "sustained.csv", "w", newline="") as handle:
+        keys = ["minute", "ns_per_day", "gpu_temp_c", "gpu_sm_clock_mhz", "gpu_power_w"]
+        writer = csv.DictWriter(handle, fieldnames=keys)
+        writer.writeheader()
+        for p in points:
+            writer.writerow({k: p.get(k, "") for k in keys})
+    (out / "sustained.json").write_text(json.dumps(summary, indent=2) + "\n")
+    plot_sustained(out, points, result)
+    return summary
+
+
+def plot_sustained(out: Path, points: list[dict], result: Result) -> None:
+    points = [p for p in points if p.get("ns_per_day")]
+    if len(points) < 2:
+        return
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return
+    fig, ax = plt.subplots(figsize=(7.5, 4))
+    minutes = [p["minute"] for p in points]
+    ax.plot(minutes, [p["ns_per_day"] for p in points], marker="o", color="#2f6fb3", label="ns/day")
+    ax.axhline(result.ns_per_day, color="#2f6fb3", linestyle=":", linewidth=1,
+               label=f"short benchmark runs ({result.ns_per_day:.1f})")
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel("minutes")
+    ax.set_ylabel("ns/day")
+    ax.spines[["top"]].set_visible(False)
+    if "gpu_temp_c" in points[0]:
+        ax2 = ax.twinx()
+        ax2.plot(minutes, [p.get("gpu_temp_c") for p in points], color="#c0504d", linewidth=1, label="GPU °C")
+        ax2.set_ylabel("GPU temperature (°C)", color="#c0504d")
+        ax2.set_ylim(20, 100)
+        ax2.spines[["top"]].set_visible(False)
+    handles = ax.get_legend_handles_labels()
+    if "gpu_temp_c" in points[0]:
+        extra = ax2.get_legend_handles_labels()
+        handles = (handles[0] + extra[0], handles[1] + extra[1])
+    ax.legend(*handles, loc="lower left", frameon=False, fontsize=8)
+    ax.set_title(f"Sustained run: {result.system}, {SHORT[result.mode][0]}, CPU {cpu_label(result)}", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(out / "sustained.png", dpi=150)
+    plt.close(fig)
 
 
 # ---------------------------------------------------------------------------- reports
+
+def pm(r: Result) -> str:
+    return f"{r.ns_per_day} ± {r.sd}" if r.sd is not None else f"{r.ns_per_day}"
+
+
+def cpu_label(r: Result) -> str:
+    if r.threads == "auto":
+        return "auto"
+    return f"{r.ranks}×{int(r.threads) // r.ranks}" if r.ranks > 1 else r.threads
+
+
+def optimise(results: list[Result], tolerance: float = 0.95) -> list[dict]:
+    """Per system and set-up: the fastest CPU set-up, and the smallest one within `tolerance` of it
+    (fewer threads for nearly the same speed leaves cores for other work)."""
+    rows = []
+    for system in dict.fromkeys(r.system for r in results):
+        for mode in dict.fromkeys(r.mode for r in results):
+            ok = [r for r in results if r.system == system and r.mode == mode and r.status == "ok"
+                  and r.threads != "auto"]
+            if not ok:
+                continue
+            best = max(ok, key=lambda r: r.ns_per_day)
+            good = [r for r in ok if r.ns_per_day >= tolerance * best.ns_per_day]
+            efficient = min(good, key=lambda r: (int(r.threads), r.ranks))
+            single = [r for r in ok if r.ranks == 1]
+            base = min(single, key=lambda r: int(r.threads)) if single else None
+            rows.append({"system": system, "atoms": best.atoms, "mode": mode, "best": best,
+                         "efficient": efficient, "base": base})
+    return rows
+
+
+def flags_for(r: Result) -> str:
+    gpu = {"cpu": "-nb cpu -pme cpu", "gpu-nb": "-nb gpu -pme cpu", "gpu-all": "-nb gpu -pme gpu -update auto"}
+    threads = " ".join(thread_flags(r.ranks, r.threads)) if r.mode == "cpu" else f"-ntmpi 1 -ntomp {r.threads}"
+    return f"gmx mdrun {gpu[r.mode]} {threads} -pin on"
+
+
+def recommendation(rows: list[dict]) -> dict:
+    """What GROMACS-TUI should use: for GPU runs (gpu-all, else gpu-nb) and CPU-only runs, the efficient
+    set-up measured on the largest system benchmarked."""
+    out: dict = {}
+    for key, modes in (("gpu", ("gpu-all", "gpu-nb")), ("cpu", ("cpu",))):
+        for mode in modes:
+            candidates = [row for row in rows if row["mode"] == mode]
+            if candidates:
+                row = max(candidates, key=lambda row: row["atoms"] or 0)
+                r = row["efficient"]
+                out[key] = {"ranks": r.ranks, "threads": int(r.threads), "setting": cpu_label(r).replace("×", "x"),
+                            "mode": mode, "system": row["system"], "ns_per_day": r.ns_per_day,
+                            "fastest": cpu_label(row["best"]).replace("×", "x"),
+                            "fastest_ns_per_day": row["best"].ns_per_day}
+                break
+    return out
+
+
+def write_thread_reports(out: Path, results: list[Result]) -> list[str]:
+    rows = optimise(results)
+    if not rows or not any(len({r.threads for r in results if r.system == row["system"] and r.mode == row["mode"]
+                                and r.status == "ok"}) > 1 or row["best"].ranks > 1 for row in rows):
+        return []
+    with open(out / "threads.csv", "w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["system", "atoms", "mode", "ranks", "threads", "threads_per_rank", "ns_per_day",
+                         "sd", "repeats", "speedup_vs_fewest_threads", "parallel_efficiency"])
+        for r in results:
+            if r.status != "ok" or r.threads == "auto":
+                continue
+            row = next(x for x in rows if x["system"] == r.system and x["mode"] == r.mode)
+            base = row["base"]
+            speedup = r.ns_per_day / base.ns_per_day if base else None
+            efficiency = speedup / (int(r.threads) / int(base.threads)) if base else None
+            writer.writerow([r.system, r.atoms, r.mode, r.ranks, r.threads, int(r.threads) // r.ranks, r.ns_per_day,
+                             r.sd if r.sd is not None else "", r.repeats,
+                             f"{speedup:.3f}" if speedup else "", f"{efficiency:.3f}" if efficiency else ""])
+    recommended = recommendation(rows)
+    (out / "recommended.json").write_text(json.dumps(recommended, indent=2) + "\n")
+    lines = ["## CPU threads", "",
+             "| System | Set-up | Fastest | ns/day | Within 5% with fewest threads | ns/day | mdrun |",
+             "| --- | --- | --- | ---: | --- | ---: | --- |"]
+    for row in rows:
+        b, e = row["best"], row["efficient"]
+        lines.append(f"| {row['system']} | {SHORT[row['mode']][0]} | {cpu_label(b)} | {pm(b)} | "
+                     f"{cpu_label(e)} | {pm(e)} | `{flags_for(e)}` |")
+    lines += ["", "Ranks×threads (e.g. 4×4) split the CPU threads into thread-MPI ranks; a plain number is one "
+              "rank with that many OpenMP threads. Fewer threads within 5% of the best leave cores free."]
+    plot_threads(out, results)
+    return lines
+
+
+def plot_threads(out: Path, results: list[Result]) -> None:
+    ok = [r for r in results if r.status == "ok" and r.threads != "auto" and r.ranks == 1]
+    if not ok:
+        return
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return
+    systems = list(dict.fromkeys(r.system for r in ok))
+    fig, axes = plt.subplots(1, len(systems), figsize=(4.2 * len(systems) + 1, 4.2), squeeze=False)
+    for ax, system in zip(axes[0], systems):
+        for mode in dict.fromkeys(r.mode for r in ok):
+            points = sorted((int(r.threads), r.ns_per_day, r.sd or 0) for r in ok if r.system == system and r.mode == mode)
+            if not points:
+                continue
+            label, colour = SHORT[mode]
+            ax.errorbar([p[0] for p in points], [p[1] for p in points], yerr=[p[2] for p in points], marker="o",
+                        color=colour, label=label, capsize=3)
+            points = [p[:2] for p in points]
+            best = max(points, key=lambda p: p[1])
+            ax.annotate(f"{best[1]:.0f}", best, textcoords="offset points", xytext=(0, 6), ha="center",
+                        fontsize=8, color=colour)
+        threads = sorted({int(r.threads) for r in ok if r.system == system})
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(threads, [str(t) for t in threads])
+        ax.set_xlabel("CPU threads")
+        ax.set_title(system, fontsize=10)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.set_ylim(bottom=0)
+    axes[0][0].set_ylabel("ns/day (higher is faster)")
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=3, frameon=False, fontsize=8)
+    fig.suptitle("Speed against the number of CPU threads", fontsize=11)
+    fig.tight_layout(rect=(0, 0.08, 1, 1))
+    fig.savefig(out / "threads.png", dpi=150)
+    plt.close(fig)
+
 
 def write_reports(out: Path, results: list[Result], machine: dict, gmx: dict, started: str) -> None:
     fields_ = list(asdict(results[0]).keys()) if results else []
@@ -336,10 +695,13 @@ def write_reports(out: Path, results: list[Result], machine: dict, gmx: dict, st
     lines = [f"{key}: {value}" for key, value in machine.items()]
     lines += [f"gromacs_{key}: {value}" for key, value in gmx.items() if key != "data_top"]
     (out / "machine.txt").write_text("\n".join(lines) + "\n")
-    rows = ["| System | Atoms | Mode | Threads | ns/day | ms/step | Note |", "| --- | ---: | --- | ---: | ---: | ---: | --- |"]
+    rows = ["| System | Atoms | Mode | CPU threads | ns/day | ± SD | n | ms/step | GPU °C / MHz | Note |",
+            "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
     for r in results:
-        rows.append(f"| {r.system} | {r.atoms or ''} | {r.mode_title} | {r.threads} | "
-                    f"{r.ns_per_day if r.ns_per_day is not None else r.status} | {r.ms_per_step or ''} | {r.note} |")
+        gpu = f"{r.gpu_temp_c:.0f} / {r.gpu_clock_mhz:.0f}" if r.gpu_temp_c is not None and r.mode != "cpu" else ""
+        rows.append(f"| {r.system} | {r.atoms or ''} | {r.mode_title} | {cpu_label(r)} | "
+                    f"{r.ns_per_day if r.ns_per_day is not None else r.status} | {r.sd if r.sd is not None else ''} | "
+                    f"{r.repeats or ''} | {r.ms_per_step or ''} | {gpu} | {r.note} |")
     best = {}
     for r in results:
         if r.status == "ok" and (r.system not in best or r.ns_per_day > best[r.system].ns_per_day):
@@ -349,7 +711,27 @@ def write_reports(out: Path, results: list[Result], machine: dict, gmx: dict, st
                + (f", GPU: {machine['gpus']}" if machine.get("gpus") else ", no NVIDIA GPU found"),
                f"GROMACS {gmx.get('version', '')} ({gmx.get('precision', '')}, SIMD {gmx.get('simd', '')}, "
                f"GPU support {gmx.get('gpu', '')})", "", *rows, "", "## Fastest set-up per system", ""]
-    summary += [f"- **{s}**: {r.mode_title}, {r.threads} threads: {r.ns_per_day} ns/day" for s, r in best.items()]
+    summary += [f"- **{s}**: {r.mode_title}, CPU {cpu_label(r)}: {r.ns_per_day} ns/day" for s, r in best.items()]
+    thread_lines = write_thread_reports(out, results)
+    if thread_lines:
+        summary += ["", *thread_lines]
+    sustained_file = out / "sustained.json"
+    if sustained_file.is_file():
+        info = json.loads(sustained_file.read_text())
+        if "late_ns_per_day" in info:
+            summary += ["", "## Sustained run", "",
+                        f"{info['system']}, {SHORT[info['mode']][0]}, CPU {info['cpu']}, {info['minutes']:g} min: "
+                        f"{info['early_ns_per_day']} ns/day at the start, {info['late_ns_per_day']} at the end "
+                        f"({info['change_percent']:+} %); short runs gave {info['short_run_ns_per_day']} ns/day."
+                        + (f" GPU up to {info['gpu_temp_max_c']:.0f} °C, clock {info['gpu_clock_early_mhz']:.0f} → "
+                           f"{info['gpu_clock_late_mhz']:.0f} MHz." if "gpu_temp_max_c" in info else ""),
+                        "A drop of more than a few percent means the machine slows down under long runs "
+                        "(heat or power limits): expect the end value in production."]
+    clocks = [r.gpu_clock_mhz for r in results if r.gpu_clock_mhz and r.mode != "cpu" and r.status == "ok"]
+    if clocks and min(clocks) < 0.8 * max(clocks):
+        summary += ["", f"**Heat warning:** the GPU clock ranged from {min(clocks):.0f} to {max(clocks):.0f} MHz between "
+                    "set-ups, so part of the differences is the GPU slowing down when hot, not the set-up itself. "
+                    "Rerun with --cool-down 65, and improve cooling for long runs."]
     summary += ["", "ns/day depends on the time step (2 fs here, 4 fs for benchRIB with virtual sites) and on "
                 "the system; compare machines on the same system. Counters are reset halfway (-resethway) so "
                 "start-up and PME tuning are not timed."]
@@ -361,6 +743,13 @@ def plot(out: Path, results: list[Result]) -> None:
     ok = [r for r in results if r.status == "ok"]
     if not ok:
         return
+    if len({cpu_label(r) for r in ok}) > 3:  # a thread scan: chart the fastest CPU set-up of each mode
+        fastest: dict[tuple[str, str], Result] = {}
+        for r in ok:
+            key = (r.system, r.mode)
+            if key not in fastest or r.ns_per_day > fastest[key].ns_per_day:
+                fastest[key] = r
+        ok = [Result(**{**asdict(r), "threads": "best"}) for r in fastest.values()]
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -380,7 +769,9 @@ def plot(out: Path, results: list[Result]) -> None:
         label, colour = SHORT[mode]
         if len(thread_counts) > 1:
             label += f", {threads} threads"
-        shade = 1.0 - 0.45 * sorted(thread_counts).index(threads) / max(1, len(thread_counts) - 1) \
+        elif threads == "best":
+            label += " (fastest CPU set-up)"
+        shade = 1.0 - 0.45 * sorted(thread_counts, key=str).index(threads) / max(1, len(thread_counts) - 1) \
             if len(thread_counts) > 1 else 1.0
         bars = ax.bar(positions, values, width * 0.92, label=label, color=colour, alpha=shade)
         ax.bar_label(bars, labels=["" if v != v else f"{v:.0f}" for v in values], fontsize=8, padding=2)
@@ -425,7 +816,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--systems", help="comma list, overrides the preset: " + ", ".join(SYSTEMS))
     parser.add_argument("--modes", default="auto", help="comma list of " + ", ".join(MODES)
                         + "; auto = CPU plus the GPU modes when a GPU is usable")
-    parser.add_argument("--threads", default="auto", help="comma list of thread counts to scan, or auto")
+    parser.add_argument("--threads", default="auto",
+                        help="auto, a comma list of thread counts, or scan (1, 2, 4 … all CPUs)")
+    parser.add_argument("--rank-scan", action="store_true",
+                        help="CPU-only runs: also split all CPU threads into 2, 4, 8 … thread-MPI ranks")
+    parser.add_argument("--tpr", action="append", default=[], metavar="[NAME=]FILE",
+                        help="benchmark your own .tpr (repeatable); with no --systems/--preset only these run")
+    parser.add_argument("--repeats", type=int, default=1,
+                        help="runs per set-up; ns/day is their mean ± SD (default %(default)s; 3 recommended)")
+    parser.add_argument("--sustained", type=float, default=0, metavar="MIN",
+                        help="afterwards run the recommended GPU (else CPU) set-up for MIN minutes and record "
+                             "whether speed drops as the machine heats up")
+    parser.add_argument("--no-tune-pme", action="store_true",
+                        help="switch off mdrun's PME load balancing (-notunepme). On a GPU that slows down when hot "
+                             "the tuning can settle on a long cut-off that stays slow; compare with and without")
+    parser.add_argument("--cool-down", type=float, default=0, metavar="C",
+                        help="before each run wait (up to 10 min) until the GPU is at or below C °C, so every run "
+                             "starts equally cool; useful on laptops (e.g. 65). 0 = off")
     parser.add_argument("--steps", type=int, help="MD steps per run (default from the preset)")
     parser.add_argument("--timeout", type=int, default=1800, help="seconds allowed per run")
     parser.add_argument("--force", action="store_true", help="run even if another mdrun is running")
@@ -434,8 +841,24 @@ def main(argv: list[str] | None = None) -> int:
     gmx = args.gmx.split() if args.gmx else default_gmx()
     env = gmx_environment(gmx)
     systems, steps = PRESETS[args.preset]
+    systems = list(systems)
+    own = []
+    for item in args.tpr:
+        name, _, path = item.rpartition("=")
+        path = Path(path).expanduser().resolve()
+        name = re.sub(r"[^\w.-]", "_", name or path.stem)
+        if not path.is_file():
+            parser.error(f"--tpr: {path} not found")
+        SYSTEMS[name] = System(name, f"Your system ({path.name})", "file", tpr=str(path))
+        own.append(name)
+    preset_given = any(a == "--preset" or a.startswith("--preset=") for a in (argv or sys.argv[1:]))
+    if own and not preset_given:
+        systems = []
     if args.systems:
         systems = [s.strip() for s in args.systems.split(",") if s.strip()]
+    systems += [s for s in own if s not in systems]
+    if args.repeats < 1:
+        parser.error("--repeats must be at least 1")
     unknown = [s for s in systems if s not in SYSTEMS]
     if unknown:
         parser.error(f"unknown system(s): {', '.join(unknown)}")
@@ -465,19 +888,37 @@ def main(argv: list[str] | None = None) -> int:
         bad = [m for m in modes if m not in MODES]
         if bad:
             parser.error(f"unknown mode(s): {', '.join(bad)}")
-    threads = [t.strip() for t in args.threads.split(",") if t.strip()] or ["auto"]
+    logical = os.cpu_count() or 1
+    physical = int(machine.get("physical_cores") or 0) or None
+    scan = args.threads.strip() == "scan"
+    if scan:
+        threads = [str(n) for n in thread_ladder(logical, physical)]
+    else:
+        threads = [t.strip() for t in args.threads.split(",") if t.strip()] or ["auto"]
+        bad = [t for t in threads if t != "auto" and not (t.isdigit() and 0 < int(t) <= logical)]
+        if bad:
+            parser.error(f"thread counts must be auto or 1-{logical}: {', '.join(bad)}")
+    say(f"CPU threads to try: {', '.join(threads)}" + (" (from 2 when PME runs on the CPU)" if scan else "")
+        + (f"; CPU-only also as {', '.join(f'{r}×{logical // r}' for r in rank_splits(logical))} ranks×threads"
+           if args.rank_scan else ""))
 
-    results = [Result(s, SYSTEMS[s].title, m, MODES[m][0], t) for s in systems for m in modes for t in threads]
+    # One CPU thread doing all of PME (CPU only, or GPU non-bonded) is never a useful set-up and is
+    # by far the slowest run, so a scan starts those at 2 threads.
+    results = [Result(s, SYSTEMS[s].title, m, MODES[m][0], t) for s in systems for m in modes for t in threads
+               if not (scan and t == "1" and m != "gpu-all" and logical > 1)]
+    if args.rank_scan and "cpu" in modes:
+        results += [Result(s, SYSTEMS[s].title, "cpu", MODES["cpu"][0], str(logical), ranks=r)
+                    for s in systems for r in rank_splits(logical)]
+        results.sort(key=lambda r: (systems.index(r.system), modes.index(r.mode)))
+    (out / "recommended.json").unlink(missing_ok=True)  # never report a previous run's advice
     (out / "plan.json").write_text(json.dumps({"systems": systems, "modes": modes, "threads": threads,
                                                "steps": steps, "total": len(results)}))
     stop = {"now": False}
     signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
     done_times: list[float] = []
     tprs: dict[str, Path | None] = {}
-    for index, result in enumerate(results, 1):
-        if stop["now"]:
-            result.status, result.note = "skipped", "benchmark stopped"
-            continue
+    runnable: list[Result] = []
+    for result in results:
         if result.mode != "cpu" and not has_gpu:
             result.status, result.note = "skipped", "no usable GPU"
             continue
@@ -488,29 +929,94 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as error:  # network or GROMACS problems: skip this system, keep going
                 say(f"  could not prepare {result.system}: {error}")
                 tprs[result.system] = None
-        tpr = tprs[result.system]
-        if tpr is None:
+        if tprs[result.system] is None:
             result.status, result.note = "failed", "input could not be prepared"
             continue
-        eta = ""
-        if done_times:
-            left = sum(done_times) / len(done_times) * (len(results) - index + 1)
-            eta = f" · about {left / 60:.0f} min left" if left >= 60 else f" · about {left:.0f} s left"
-        say(f"[{index}/{len(results)}] {result.system} · {result.mode_title} · threads {result.threads}{eta}")
-        run_one(result, tpr, out / "runs", gmx, env, steps, args.timeout)
-        if result.wall_s:
-            done_times.append(result.wall_s)
-        if result.status == "ok":
-            say(f"    {result.ns_per_day:.1f} ns/day · {result.ms_per_step} ms/step"
-                + (f" · {result.atoms:,} atoms" if result.atoms else "") + (f" · {result.note}" if result.note else ""))
-        else:
-            say(f"    {result.status}: {result.note}")
-        write_reports(out, results, machine, info, started)  # partial results survive a stop
+        runnable.append(result)
+    # Repeats are interleaved (every set-up once, then every set-up again ...) and each round starts at a
+    # different set-up, so that a machine warming up and slowing down affects all set-ups alike instead of
+    # favouring whichever runs first.
+    state = {id(r): {"samples": [], "tune": False if args.no_tune_pme else None, "steps": steps, "dead": False}
+             for r in runnable}
+    total, count = len(runnable) * args.repeats, 0
+    for round_ in range(args.repeats):
+        if args.repeats > 1 and not stop["now"]:
+            say(f"Round {round_ + 1}/{args.repeats}")
+        # each round starts one set-up later, so no set-up always runs first (on a cooler machine)
+        shift = round_ % len(runnable) if runnable else 0
+        for result in runnable[shift:] + runnable[:shift]:
+            st = state[id(result)]
+            if st["dead"] or stop["now"]:
+                continue
+            cool_down(args.cool_down, stop)
+            count += 1
+            eta = ""
+            if done_times:
+                left = sum(done_times) / len(done_times) * (total - count + 1)
+                eta = f" · about {left / 60:.0f} min left" if left >= 60 else f" · about {left:.0f} s left"
+            say(f"[{count}/{total}] {result.system} · {result.mode_title} · CPU {cpu_label(result)}{eta}")
+            trial = Result(**asdict(result))
+            st["tune"] = run_one(trial, tprs[result.system], out / "runs", gmx, env, st["steps"], args.timeout,
+                                 f"_rep{round_ + 1}" if args.repeats > 1 else "", st["tune"])
+            if trial.wall_s:
+                done_times.append(trial.wall_s)
+            gpu = (f" · GPU {trial.gpu_temp_c:.0f} °C, {trial.gpu_clock_mhz:.0f} MHz"
+                   if trial.gpu_temp_c is not None and result.mode != "cpu" else "")
+            if trial.status != "ok":
+                say(f"    {trial.status}: {trial.note}")
+                if not st["samples"]:
+                    for key, value in asdict(trial).items():
+                        setattr(result, key, value)
+                    st["dead"] = True
+                continue
+            st["steps"] = trial.nsteps
+            st["samples"].append(trial)
+            finalise(result, st["samples"])
+            say(f"    {trial.ns_per_day:.1f} ns/day · {trial.ms_per_step} ms/step"
+                + (f" · {trial.atoms:,} atoms" if trial.atoms else "") + gpu
+                + (f" · {trial.note}" if trial.note else ""))
+            write_reports(out, results, machine, info, started)  # partial results survive a stop
+    for result in runnable:
+        if not state[id(result)]["samples"] and result.status == "pending":
+            result.status, result.note = "skipped", "benchmark stopped"
+    if args.repeats > 1:
+        say("Mean ± SD over the repeats:")
+        for result in runnable:
+            if result.status == "ok":
+                say(f"    {result.system} · {SHORT[result.mode][0]} · CPU {cpu_label(result)}: "
+                    f"{result.ns_per_day:.1f}" + (f" ± {result.sd:.1f}" if result.sd is not None else "")
+                    + f" ns/day (n={result.repeats})"
+                    + (f" · GPU {result.gpu_temp_c:.0f} °C, {result.gpu_clock_mhz:.0f} MHz"
+                       if result.gpu_temp_c is not None and result.mode != "cpu" else ""))
+
+    (out / "sustained.json").unlink(missing_ok=True)
+    rec_file = out / "recommended.json"
+    if args.sustained > 0 and not stop["now"] and rec_file.is_file():
+        rec = json.loads(rec_file.read_text())
+        choice = rec.get("gpu") or rec.get("cpu")
+        if choice:
+            pick = next((r for r in results if r.status == "ok" and r.system == choice["system"]
+                         and r.mode == choice["mode"] and r.ranks == choice["ranks"]
+                         and r.threads == str(choice["threads"])), None)
+            if pick:
+                say(f"Sustained run: {pick.system} · {SHORT[pick.mode][0]} · CPU {cpu_label(pick)} · "
+                    f"{args.sustained:g} min")
+                info_s = sustained(pick, tprs[pick.system], out, gmx, env, args.sustained)
+                if "late_ns_per_day" in info_s:
+                    say(f"    start {info_s['early_ns_per_day']} → end {info_s['late_ns_per_day']} ns/day "
+                        f"({info_s['change_percent']:+} %); short runs {pick.ns_per_day}")
+    elif args.sustained > 0 and not rec_file.is_file():
+        say("Sustained run skipped: it needs a thread scan (--threads scan or a list) to choose the set-up.")
 
     write_reports(out, results, machine, info, started)
     ok = [r for r in results if r.status == "ok"]
     say(f"Done: {len(ok)}/{len(results)} runs succeeded. Results: {out / 'summary.md'}, results.csv"
         + (", results.png" if (out / "results.png").exists() else ""))
+    recommended = out / "recommended.json"
+    if recommended.exists():
+        for key, rec in json.loads(recommended.read_text()).items():
+            say(f"Recommended for {key.upper()} runs: {rec['setting']} CPU threads ({rec['ns_per_day']} ns/day on "
+                f"{rec['system']}; fastest {rec['fastest']} at {rec['fastest_ns_per_day']} ns/day)")
     return 0 if ok else 1
 
 

@@ -1,4 +1,5 @@
 import csv
+import json
 import textwrap
 
 import benchmark as bm
@@ -20,8 +21,13 @@ FAKE_GMX = textwrap.dedent("""\
         { echo "   dt                             = 0.002"; echo "There are: 8100 Atoms"
           [[ "$args" == *"-update auto"* ]] && echo "PP task will update and constrain coordinates on the GPU"
           echo "                 (ns/day)    (hour/ns)"
-          if [[ "$args" == *"-nb cpu"* ]]; then echo "Performance:       50.000        0.480"
-          else echo "Performance:      400.000        0.060        1.000       8.100"; fi
+          t=0; r=1
+          for ((i=1;i<=$#;i++)); do j=$((i+1)); [ "${!i}" = "-ntomp" ] && t="${!j}"; [ "${!i}" = "-ntmpi" ] && r="${!j}"; done
+          if [ "$t" = 0 ]; then speed=50; [[ "$args" == *"-nb cpu"* ]] || speed=400
+          elif [[ "$args" == *"-nb cpu"* ]]; then n=$((t*r)); [ $n -gt 8 ] && n=8; extra=0; [ $r -gt 1 ] && extra=2; speed=$((n*10 + extra))
+          else n=$t; [ $n -gt 4 ] && n=4; speed=$((300 + n*20)); [ $t -ge 16 ] && speed=$((speed + 2)); fi
+          if [[ "$args" == *"-nb cpu"* ]]; then echo "Performance:       $speed.000        0.480"
+          else echo "Performance:      $speed.000        0.060        1.000       8.100"; fi
         } > "$name.log"; exit 0 ;;
     esac
     exit 1
@@ -65,15 +71,72 @@ def test_full_run_with_a_stand_in_gmx(tmp_path, monkeypatch):
     assert code == 0
     rows = list(csv.DictReader(open(out / "results.csv")))
     assert len(rows) == 6 and all(r["status"] == "ok" for r in rows)       # 3 modes x 2 thread counts
-    cpu = next(r for r in rows if r["mode"] == "cpu")
-    gpu = next(r for r in rows if r["mode"] == "gpu-all")
-    assert float(cpu["ns_per_day"]) == 50.0 and float(gpu["ns_per_day"]) == 400.0
+    cpu = next(r for r in rows if r["mode"] == "cpu" and r["threads"] == "4")
+    gpu = next(r for r in rows if r["mode"] == "gpu-all" and r["threads"] == "8")
+    assert float(cpu["ns_per_day"]) == 40.0 and float(gpu["ns_per_day"]) == 380.0
     assert "update on GPU" in gpu["note"] and cpu["atoms"] == "8100"
     summary = (out / "summary.md").read_text()
-    assert "Fastest set-up per system" in summary and "400.0 ns/day" in summary
+    assert "Fastest set-up per system" in summary and "380.0 ns/day" in summary
 
 
 def test_refuses_while_another_mdrun_runs(tmp_path, monkeypatch):
     gmx = fake_gmx(tmp_path)
     monkeypatch.setattr(bm, "running_mdruns", lambda exclude=frozenset(): [(123, "gmx mdrun -deffnm md")])
     assert bm.main(["--gmx", str(gmx), "--out", str(tmp_path / "o"), "--systems", "water-24k"]) == 2
+
+
+def test_thread_scan_finds_fastest_and_efficient(tmp_path, monkeypatch):
+    gmx = fake_gmx(tmp_path)
+    monkeypatch.setattr(bm, "machine_info", lambda: {"cpu": "Test", "logical_cpus": "16", "physical_cores": "8",
+                                                     "gpus": "Test GPU"})
+    monkeypatch.setattr(bm, "running_mdruns", lambda exclude=frozenset(): [])
+    monkeypatch.setattr(bm.os, "cpu_count", lambda: 16)
+    out = tmp_path / "out"
+    assert bm.main(["--gmx", str(gmx), "--out", str(out), "--systems", "water-24k", "--modes", "cpu,gpu-all",
+                    "--threads", "scan", "--rank-scan", "--steps", "2000"]) == 0
+    rows = list(csv.DictReader(open(out / "results.csv")))
+    assert len(rows) == 4 + 4 + 5                           # cpu 2..16 + 4 rank splits + gpu 1..16
+    rec = json.loads((out / "recommended.json").read_text())
+    # CPU: speed grows to 8 threads then flat; splitting into ranks adds 2 ns/day -> fastest 2x8,
+    # but 8 threads on one rank is within 5 % with fewer threads
+    assert rec["cpu"]["fastest"] == "2x8" and rec["cpu"]["setting"] == "8"
+    # GPU: flat beyond 4 threads (16 is 2 ns/day faster) -> 4 threads is within 5 %
+    assert rec["gpu"]["setting"] == "4" and rec["gpu"]["fastest"] == "16"
+    assert (out / "threads.csv").exists() and "## CPU threads" in (out / "summary.md").read_text()
+    if (out / "results.png").exists():
+        assert (out / "threads.png").exists()
+
+
+def test_gromacs_tui_thread_flags():
+    import pytest
+    import prep_pipeline as pp
+    assert pp.thread_flags("auto") == ""
+    assert pp.thread_flags("8") == " -ntmpi 1 -ntomp 8 -pin on"
+    assert pp.thread_flags("2x8") == " -ntmpi 2 -ntomp 8 -pin on" == pp.thread_flags("2×8")
+    with pytest.raises(ValueError):
+        pp.thread_flags("lots")
+    project = pp.Project.__new__(pp.Project)
+    project.settings = pp.Settings(threads="2x4", device="gpu")
+    project.root = project.meta = None
+    assert "-ntmpi 2 -ntomp 4 -pin on" in pp.Project.commands(project, "md", ("gmx",), None)[1]
+
+
+def test_repeats_own_tpr_and_sustained(tmp_path, monkeypatch):
+    gmx = fake_gmx(tmp_path)
+    monkeypatch.setattr(bm, "machine_info", lambda: {"cpu": "Test", "logical_cpus": "16", "physical_cores": "8", "gpus": "Test GPU"})
+    monkeypatch.setattr(bm, "running_mdruns", lambda exclude=frozenset(): [])
+    monkeypatch.setattr(bm, "gpu_sample", lambda: {"gpu_temp_c": 70.0, "gpu_sm_clock_mhz": 1500.0,
+                                                   "gpu_power_w": 80.0})
+    monkeypatch.setattr(bm.os, "cpu_count", lambda: 16)
+    own = tmp_path / "membrane.tpr"
+    own.write_bytes(b"tpr")
+    out = tmp_path / "out"
+    assert bm.main(["--gmx", str(gmx), "--out", str(out), "--tpr", f"mine={own}", "--modes", "gpu-all",
+                    "--threads", "4,8", "--repeats", "3", "--sustained", "0.02", "--steps", "2000"]) == 0
+    rows = list(csv.DictReader(open(out / "results.csv")))
+    assert {r["system"] for r in rows} == {"mine"}          # own .tpr only: no preset systems
+    assert all(r["repeats"] == "3" and r["sd"] == "0.0" and r["samples"].count(";") == 2 for r in rows)
+    assert len(list((out / "runs").glob("mine_gpu-all_r1_t4_rep*"))) == 3
+    assert (out / "sustained.json").exists() and (out / "sustained.csv").exists()
+    assert "± SD" in (out / "summary.md").read_text()
+    bm.SYSTEMS.pop("mine", None)
