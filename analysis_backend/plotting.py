@@ -53,7 +53,8 @@ def generate_plotly_html(results: List[AnalysisResult], selected_name: Optional[
     return output_html
 
 def save_static_plot(result: AnalysisResult, output_png: str = "plot.png") -> str:
-    """A static PNG of the result (300 dpi) for notes and slides; skipped without matplotlib."""
+    """A static plot of the result (.png at 300 dpi, or .svg/.pdf by the file's extension); skipped without
+    matplotlib."""
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -79,7 +80,7 @@ def save_static_plot(result: AnalysisResult, output_png: str = "plot.png") -> st
     fig.tight_layout()
     fig.savefig(output_png)
     plt.close(fig)
-    print(f"[PLOT] PNG saved to: {output_png}")
+    print(f"[PLOT] Plot saved to: {output_png}")
     return output_png
 
 

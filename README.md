@@ -10,7 +10,7 @@ GROMACS molecular-dynamics simulations. A step-by-step tutorial for the whole to
 | GROMACS-TUI | Build and run a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production), or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber) with its own protocol; checks after each step | available |
 | Tools | Force-field converter (AMBER / CHARMM / GROMACS, via ParmEd), MDP writer, and job-script writer for SLURM, PBS Pro, Torque, SGE and LSF | available |
 | Monitor | Every mdrun running on this machine plus watched logs and folders, in one live table with the detailed dashboard for the selected run | available |
-| Analysis | One structural analysis at a time (RMSD, RMSF, radius of gyration) with live progress, then a terminal plot per analysis with a cursor and a plain-language guide | RMSD, RMSF, RoG; thermodynamic planned |
+| Analysis | Give a simulation folder; choose analyses (RMSD, RMSF, radius of gyration), trajectories, data and plot formats and an output folder; runs one after another with live progress, then one terminal plot per analysis with a cursor and a plain-language guide | RMSD, RMSF, RoG; thermodynamic planned |
 
 ## Home tab
 
@@ -182,19 +182,25 @@ whether or not Fmax reached `emtol`; for ready-made systems this is therefore a 
 
 ## Analysis tab
 
-- **One analysis at a time**: RMSD (`gmx rms`), RMSF (`gmx rmsf`) or radius of gyration (`gmx gyrate`),
-  chosen at the top of the analysis screen. Inputs start from the project open in GROMACS-TUI (its
-  last run's `.tpr`/`.xtc`, results in `<project>/analysis`).
-- **Live progress**: phase, progress bar, frames done of the total, simulated time reached, frames/s and
-  time left, plus a scrolling log of everything gmx prints. The total comes from the trajectory's frame
-  headers (read in milliseconds, nothing written beside the trajectory); between gmx's sparse progress
-  prints the frame count is projected from the measured speed. **Stop** ends the run's process group.
-- **Results**: one tab per analysis type, showing the newest result of that type in the results folder.
-  Each has a braille line plot (raw data plus a running mean), a cursor (←/→, PgUp/PgDn, Home/End, click;
-  `S` toggles the mean) with an exact readout, a plain-language "what it shows / this run" guide with
-  the run's numbers, gmx's own warnings and the statistical checks, and the run's files: `result.csv`,
-  `plot.png` (300 dpi), `plot.html` (Plotly), `result.xvg`, `metadata.json`, `execution.log`.
-- Each run gets its own folder `<results>/<rmsd|rmsf|rog>-<id>/`; nothing is overwritten.
+Laid out like GROMACS-TUI: numbered input cards on the left, checklist, progress and plots on the right.
+
+- **1 Simulation folder**: give the folder and press *Find files*; `.tpr`, `.xtc/.trr` (with time span and
+  frame count from the frame headers), `.ndx` and `.edr` are found up to three levels down. Starts from the
+  project open in GROMACS-TUI.
+- **2 Analyses** (one or more): RMSD (`gmx rms`), RMSF (`gmx rmsf`), radius of gyration (`gmx gyrate`), each
+  with its group; shared time window and whole-molecule option.
+- **3 Files**: one or more trajectories (the longest with a matching `.tpr` is preselected); each is paired
+  with the `.tpr` of the same name (`.partNNNN` stripped), or one chosen `.tpr`; optional index.
+- **4 Data output**: `.csv`, `.tsv`, `.xvg`. **5 Plot output**: `.png` (300 dpi), `.svg`, `.pdf`, `.html`.
+- **6 Output folder** (default `<folder>/analysis`): each run writes `<rmsd|rmsf|rog>_<trajectory>/`; reruns
+  ask before replacing.
+- Every analysis × trajectory pair runs one after another. **Progress**: phase, overall and per-run bars,
+  frames done of the total, simulated time, frames/s and time left (projected between gmx's sparse progress
+  prints), and a scrolling log. **Stop** ends the run's process group and cancels the rest.
+- **Plots**: one tab per analysis type with every result of that type in the output folder overlaid (up to
+  6, colour key), a braille line plot with running means, a cursor (←/→, PgUp/PgDn, Home/End, click; `S`
+  toggles the mean) with each result's value, and a plain-language guide with each run's numbers, a
+  side-by-side comparison, gmx's warnings and the statistical checks.
 
 ## Monitor tab
 
@@ -334,9 +340,9 @@ For a manual TUI smoke check, launch `python dashboard.py` and:
    optionally save the verified command.
 3. In GROMACS-TUI, create a folder, fetch 1L2Y, Create project, choose
    amber99sb-ildn/tip3p, short stages, Save, then Run all to the end.
-4. Open Analysis → Structural → RMSD: the project's `md.tpr`/`md.xtc` are filled
-   in; Run shows live progress and then the plot. Switch to RMSF and RoG and run
-   them too; each gets its own results tab.
+4. Open Analysis: the project folder is filled in and its files found. Tick RMSD,
+   RMSF and RoG and two trajectories, Run: six runs follow one another with live
+   progress, then each analysis tab shows both trajectories in one plot.
 5. Start an mdrun (from GROMACS-TUI or a terminal) and open Monitor: it appears within two seconds.
    Watch a folder of finished runs to see them listed as complete.
 6. Press `Ctrl+Q` to exit.
@@ -358,7 +364,7 @@ ui_common.py   Shared dialog and table helpers
 prep_pipeline.py  GROMACS-TUI steps: settings, MDP generation, scripts, detached runs, checks
 gromacs_tui_tab.py  GROMACS-TUI tab UI
 tools_tab.py   Tools tab UI (converter, MDP writer, job-script writer)
-workflow_ui.py Analysis screen: one analysis at a time, live progress, terminal plots and guide
+workflow_ui.py Analysis tab: file detection, run queue, live progress, terminal plots and guide
 workflow_worker.py  Analysis worker process (runs the analysis backend, writes CSV/PNG/HTML)
 workflow_validation.py  Fast input checks before an analysis
 analysis_backend/  RMSD, RMSF and radius-of-gyration wrappers around gmx, with statistics

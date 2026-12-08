@@ -40,7 +40,9 @@ def main():
         from analysis_backend.rmsd import run_rmsd
         from analysis_backend.rmsf import run_rmsf
         from analysis_backend.radius_of_gyration import run_gyrate
-        common = dict(tpr_file=request["topology"], traj_file=request["trajectory"], index_file=request["index"] or None, b=float(request["begin"]), e=float(request["end"]), output_prefix="result")
+        prefix = {"RMSD": "rmsd", "RMSF": "rmsf"}.get(request["mode"], "rog")
+        common = dict(tpr_file=request["topology"], traj_file=request["trajectory"], index_file=request["index"] or None,
+                      b=float(request["begin"]), e=float(request["end"]), output_prefix=prefix)
         if request["mode"] == "RMSD":
             result = run_rmsd(**common, fit_group=request["group"], calc_group=request["group"],
                               pbc=bool(request.get("pbc", True)))
@@ -49,10 +51,20 @@ def main():
         else:
             result = run_gyrate(**common, group=request["group"], pbc=bool(request.get("pbc", True)))
         Path("metadata.json").write_text(json.dumps(result.metadata, indent=2, default=str))
+        # data in the formats asked for (the backend always writes .csv and gmx's .xvg)
+        formats = request.get("formats") or ["csv"]
+        if "tsv" in formats:
+            result.data.to_csv(f"{prefix}.tsv", sep="\t", index=False)
+        for ext in ("csv", "xvg"):
+            if ext not in formats:
+                Path(f"{prefix}.{ext}").unlink(missing_ok=True)
         print("[phase] Writing plots", flush=True)
         from analysis_backend.plotting import generate_plotly_html, save_static_plot
-        generate_plotly_html([result], output_html="plot.html")
-        save_static_plot(result, "plot.png")
+        for ext in request.get("plots", ["png"]):
+            if ext == "html":
+                generate_plotly_html([result], output_html=f"{prefix}.html")
+            else:
+                save_static_plot(result, f"{prefix}.{ext}")
         print(result.statistics, flush=True)
         print("[phase] Done", flush=True)
         return

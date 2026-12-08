@@ -67,15 +67,6 @@ class MDPipelineApp(App[None]):
     TabPane > VerticalScroll {
         height: 1fr;
     }
-    #analysis-intro, .planned {
-        height: auto;
-        margin-bottom: 1;
-    }
-    #analysis-structural-view {
-        display: none;
-        height: auto;
-        margin-top: 1;
-    }
     Button {
         margin-right: 1;
     }
@@ -101,24 +92,8 @@ class MDPipelineApp(App[None]):
             with TabPane("Tools", id="tools"):
                 yield ToolsPane()
             with TabPane("Analysis", id="analysis"):
-                with VerticalScroll():
-                    yield Static(
-                        "Structural analyses run one at a time with live progress (frames, time left) and show "
-                        "their result as a plot you can read in the terminal, with a plain-language guide. "
-                        "Pick one to start; you can switch type on the analysis screen. "
-                        "Thermodynamic analysis is planned.",
-                        id="analysis-intro",
-                    )
-                    with Horizontal(id="analysis-categories"):
-                        yield Button("Structural", id="analysis-structural", variant="primary")
-                        yield Button("Thermodynamic", id="analysis-thermodynamic")
-                    with Vertical(id="analysis-structural-view"):
-                        yield Static("RMSD: has the structure changed?  RMSF: which parts move most?  "
-                                     "RoG: does it stay compact?")
-                        with Horizontal(id="analysis-methods"):
-                            yield Button("RMSD", id="analysis-rmsd")
-                            yield Button("RMSF", id="analysis-rmsf")
-                            yield Button("Radius of gyration", id="analysis-rog")
+                from workflow_ui import AnalysisPane
+                yield AnalysisPane()
         yield Footer()
 
     def action_refresh_environment(self) -> None:
@@ -126,19 +101,6 @@ class MDPipelineApp(App[None]):
 
     def gromacs_command_text(self) -> str:
         return self.query_one("#gromacs-command", Input).value
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        button_id = event.button.id
-        if button_id in {"analysis-rmsd", "analysis-rmsf", "analysis-rog"}:
-            from workflow_ui import WorkflowScreen
-            mode = {"analysis-rmsd": "RMSD", "analysis-rmsf": "RMSF", "analysis-rog": "RoG"}[button_id]
-            self.push_screen(WorkflowScreen(mode, self.gromacs_command_text()))
-        elif button_id == "analysis-structural":
-            view = self.query_one("#analysis-structural-view", Vertical)
-            view.display = not view.display
-        elif button_id == "analysis-thermodynamic":
-            self.notify("Thermodynamic analysis (energy, temperature, pressure, density) is not built yet.")
-
 
 def launch_tui() -> None:
     MDPipelineApp().run()

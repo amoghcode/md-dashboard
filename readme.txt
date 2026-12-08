@@ -74,15 +74,15 @@ Five tabs across the top:
     GROMACS-TUI  build a system and run it step by step
     Monitor      every mdrun on this machine and any logs you choose to watch
     Tools        force-field converter, MDP writer, cluster job-script writer
-    Analysis     RMSD, RMSF and radius of gyration of a trajectory, with live
-                 progress and a readable plot of each result
+    Analysis     RMSD, RMSF and radius of gyration of one or more trajectories,
+                 with live progress and a readable plot per analysis
 
 Cards with a title in their border group related settings. Grey (disabled) fields
 and buttons wait for an earlier step; a short line under them usually says which.
 
 Paths: type Linux paths (/home/me/md/run1). In GROMACS-TUI, the Tools tab and the
-benchmark you can also type Windows paths (D:\md\run1, D:/md/run1): under WSL they are
-translated to /mnt/d/... for you. Elsewhere (Monitor, Analysis) use /mnt/d/... .
+benchmark and Analysis you can also type Windows paths (D:\md\run1, D:/md/run1): under
+WSL they are translated to /mnt/d/... for you. In Monitor use /mnt/d/... .
 
 Keys: Ctrl+Q quit, Ctrl+R re-run the Home checks.
 
@@ -442,60 +442,84 @@ Select a row to see its details (folder, PID, command line, energies).
 7. ANALYSIS TAB
 ======================================================================================
 
-Three structural analyses, run ONE AT A TIME:
+Like GROMACS-TUI: the left half has numbered cards, filled in from top to bottom (each
+unlocks when the one before it is done); the right half has the Checklist, the
+Progress trackers and the Plots.
+
+Three structural analyses:
     RMSD                has the structure changed from the start?    (gmx rms)
     RMSF                which parts move the most?                    (gmx rmsf)
     Radius of gyration  does the molecule stay compact?               (gmx gyrate)
 
-Press "Structural", then one of them. The analysis screen opens; you can switch
-type with the buttons at its top (the Group changes to the usual one for that type:
-Backbone, C-alpha, Protein, unless you have typed your own).
+  1 Simulation folder
+        Type the folder of a simulation (Linux or Windows path) and press "Find
+        files" (or Enter). Everything in it, and up to three levels below, is found:
+        topologies (.tpr), trajectories (.xtc/.trr, with their time span and frame
+        count, read from the file headers in a moment), index files (.ndx). If a
+        project is open in GROMACS-TUI, its folder is filled in and searched when you
+        open the tab.
+  2 Analyses (one or more)
+        Tick RMSD, RMSF and/or Radius of gyration. Set the group for each (defaults
+        Backbone, C-alpha, Protein; with an index file, any group in it), the time
+        window in ns (-1 = to the end), and "Make molecules whole first" (RMSD and
+        radius of gyration; untick it if gmx stops with "inconsistent shifts over
+        periodic boundaries", which happens when the trajectory holds fewer atoms
+        than the .tpr, e.g. water removed when it was saved).
+  3 Files
+        Tick the trajectories to analyse; the longest one with a matching .tpr (the
+        production run) is ticked for you. Each trajectory is paired with the .tpr
+        of the same name (prod1.part0017.xtc -> prod1.tpr); or choose one .tpr for
+        all. Optionally choose an index file.
+  4 Data output
+        .csv (default), .tsv and/or .xvg (gmx's own file, for xmgrace).
+  5 Plot output
+        .png (300 dpi, default), .svg, .pdf and/or .html (interactive, opens in a
+        browser). None is allowed: data only.
+  6 Output folder
+        Default: <simulation folder>/analysis. Each run gets its own folder named
+        after the analysis and the trajectory: rmsd_md/, rmsf_md/, rog_md/ ...
+        Running again with the same names asks before replacing them.
+        "Run" starts; "Stop" ends the current run and cancels the rest.
 
-If a project is open in GROMACS-TUI, the screen starts with its last run's .tpr and
-.xtc and the results folder <project>/analysis. Otherwise give:
-  - Topology (.tpr) and trajectory (.xtc/.trr) from the same run
-  - an optional index (.ndx) and the group (Backbone, C-alpha, Protein, System, or a
-    group from your index)
-  - Start and End in ns (-1 = to the end of the trajectory)
-  - "Make molecules whole first" (RMSD and radius of gyration): leave it ticked.
-    Untick it if gmx stops with "inconsistent shifts over periodic boundaries",
-    which happens when the trajectory holds fewer atoms than the .tpr (e.g. water
-    removed when it was saved).
-  - the results folder: each run gets its own subfolder (rmsd-<id>, rmsf-<id>,
-    rog-<id>), so nothing is overwritten.
+Every chosen analysis runs on every chosen trajectory, ONE AFTER ANOTHER (e.g. 3
+analyses x 2 trajectories = 6 runs).
 
-Press "Run". The Progress card shows:
-  - the phase (checking inputs, running gmx, writing plots)
-  - a progress bar, frames done of the total, the simulated time reached, the
-    speed in frames per second and the time left. gmx reports its progress only
-    now and then on long runs (every 10, 100, 1000 ... frames), so in between the
-    count is projected from the measured speed and marked with "~".
-  - a scrolling log with everything gmx prints.
-"Stop" ends the run (its partial files stay). Back and Escape wait until the run has
-ended. The time-window check is fast even for very large trajectories: only the
-frame headers are read and nothing is written next to your files.
+Right half:
+  Checklist   a tick per card with what you chose; NOT READY says what is missing,
+              READY says how many runs will be made. During and after a batch it
+              lists each run: done (with its time), running, failed (with gmx's
+              reason and a hint), stopped or skipped.
+  Progress    the current run and phase; "All runs" and "This run" bars; frames
+              done of the total, simulated time reached, frames/s and time left
+              (gmx reports progress only now and then on long runs, every 10, 100,
+              1000 ... frames, so in between the count is projected from the speed
+              and marked with "~"); and a scrolling log of everything gmx prints.
+  Plots       one tab per analysis type. Every result of that type in the output
+              folder is drawn in the same plot (up to 6, newest), one colour each
+              with a colour key, so trajectories can be compared directly.
+                - One result: blue = data, orange = running mean (the trend through
+                  the frame-to-frame noise).
+                - Several results: each line is that result's running mean; press S
+                  to see the raw data instead.
+              Click the plot (or Tab to it), then: Left/Right one step, PgUp/PgDn
+              10 %, Home/End to the ends, S running mean on/off. The line under the
+              plot gives the exact time (or residue) and every result's value there.
+              Under it:
+                - "What it shows": the quantity in plain words.
+                - per result: start, highest point, last-quarter mean +/- SD, whether
+                  the curve has levelled off (the change from the third to the last
+                  quarter compared with the frame-to-frame scatter); for RMSF the
+                  most and least mobile residues.
+                - with several results: their last-quarter (or RMSF) means side by
+                  side, lowest first.
+                - "Checks": gmx's own warnings (e.g. "topology has N atoms, whereas
+                  trajectory has M") and the statistical checks.
+                - the files of each result.
 
-When it finishes, the result opens in its own tab (RMSD, RMSF, Radius of gyration),
-one plot per analysis. The newest result of each type in the results folder is
-shown, also after a restart (press Enter in the results-folder field to load a
-different folder). In each tab:
-  - The plot. Blue: the data. Orange: a running mean (RMSD and radius of
-    gyration), so the trend is visible through the frame-to-frame noise.
-  - Click the plot (or Tab to it), then move the cursor: Left/Right one step,
-    PgUp/PgDn 10 %, Home/End to the ends, S to hide or show the running mean. The
-    line under the plot gives the exact time (or residue) and value.
-  - "What it shows" explains the quantity in plain words; "This run" gives this
-    result's numbers: start, highest point, the last quarter's mean +/- SD, whether
-    the curve has levelled off (the change from the third to the last quarter
-    compared with the frame-to-frame scatter), and for RMSF the most and least
-    mobile residues.
-  - "Checks" lists gmx's own warnings (e.g. "topology has N atoms, whereas
-    trajectory has M") and the statistical checks.
-  - The files of the run: result.csv (the numbers), plot.png (300 dpi, for notes
-    and slides), plot.html (interactive, opens in a browser), result.xvg,
-    metadata.json (every setting and the exact gmx command), execution.log.
-Compare results between runs (e.g. wild type vs mutant, same group and window)
-rather than against fixed cut-offs.
+Each run's folder holds the chosen data and plot files (named rmsd.csv, rmsd.png
+...), metadata.json (every setting and the exact gmx command), request.json and
+execution.log. Compare runs with the same group and time window (e.g. wild type vs
+mutant) rather than against fixed cut-offs.
 
 Thermodynamic analysis is planned and not yet active.
 
@@ -532,7 +556,7 @@ Thermodynamic analysis is planned and not yet active.
   Benchmark results folder: summary.md and the files listed in 3.5.
   GROMACS builds: ~/software/gromacs-<version>-<cpu|cuda>, with the build log
     md-dashboard-build.log.
-  Analysis results: <results folder>/<rmsd|rmsf|rog>-<id>/ (see section 7).
+  Analysis results: <output folder>/<rmsd|rmsf|rog>_<trajectory>/ (see section 7).
   Step logs: logs/ in the project folder.
   Dashboard settings (chosen gmx, watched folders, benchmark thread advice):
     ~/.config/md-dashboard/settings.json (Windows: %APPDATA%\md-dashboard\).
@@ -597,5 +621,5 @@ Thermodynamic analysis is planned and not yet active.
     Tools -> Job script writer -> Save script -> submit; resubmit to continue.
 
   Analysing a run:
-    Analysis -> Structural -> RMSD (or RMSF, Radius of gyration) -> Run -> read the
-    plot and its guide; switch type at the top and Run the next one.
+    Analysis: 1 folder, Find files -> 2 tick analyses -> 3 tick trajectories ->
+    4 data format -> 5 plot format -> 6 output folder -> Run -> read the plots.

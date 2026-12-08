@@ -84,9 +84,29 @@ def test_chart_and_guide_render():
     from workflow_ui import braille_chart, explain, running_mean
     xs = [i / 10 for i in range(200)]
     ys = [0.1 + 0.1 * (1 - 0.9 ** i) for i in range(200)]
-    chart = braille_chart(xs, ys, 80, 15, smooth=running_mean(ys, 9), cursor=50)
-    assert len(chart.plain.splitlines()) == 15 and any("⠀" < ch <= "⣿" for ch in chart.plain)
-    guide = explain("RMSD", {"xs": xs, "ys": ys, "xlabel": "Time (ns)"}).plain
+    chart = braille_chart([(xs, ys, "blue"), (xs, running_mean(ys, 9), "orange")], 80, 15, cursor_x=5.0)
+    assert len(chart.plain.splitlines()) == 15 and any("\u2800" < ch <= "\u28ff" for ch in chart.plain)
+    guide = explain("RMSD", [{"label": "md", "xs": xs, "ys": ys, "xlabel": "Time (ns)"}]).plain
     assert "levelled off" in guide and "Last quarter" in guide
-    rmsf = explain("RMSF", {"xs": list(range(1, 31)), "ys": [0.1] * 29 + [0.5], "xlabel": "Residue"}).plain
+    two = explain("RMSD", [{"label": "wt", "xs": xs, "ys": ys, "xlabel": "Time (ns)"},
+                           {"label": "mut", "xs": xs, "ys": [y + 0.1 for y in ys], "xlabel": "Time (ns)"}]).plain
+    assert "Last-quarter means, lowest first: wt" in two
+    rmsf = explain("RMSF", [{"label": "md", "xs": list(range(1, 31)), "ys": [0.1] * 29 + [0.5],
+                             "xlabel": "Residue"}]).plain
     assert "Most mobile residues: 30 (0.500)" in rmsf
+
+
+def test_detection_pairs_trajectories_with_their_topology(tmp_path):
+    from workflow_ui import detect_files, run_labels, topology_for
+    for name in ("md.tpr", "md.xtc", "nvt.tpr", "nvt.xtc", "prod1.tpr", "prod1.part0017.xtc", "index.ndx",
+                 "#md.xtc.1#", ".hidden/x.xtc", "a/md.xtc"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).touch()
+    found = detect_files(tmp_path)
+    names = sorted(p.relative_to(tmp_path).as_posix() for p in found["traj"])
+    assert names == ["a/md.xtc", "md.xtc", "nvt.xtc", "prod1.part0017.xtc"]
+    assert [p.name for p in found["ndx"]] == ["index.ndx"]
+    assert topology_for(tmp_path / "prod1.part0017.xtc", found["tpr"]).name == "prod1.tpr"
+    assert topology_for(tmp_path / "a" / "md.xtc", found["tpr"]) == tmp_path / "md.tpr"
+    labels = run_labels(found["traj"])
+    assert labels[tmp_path / "a" / "md.xtc"] == "a_md" and labels[tmp_path / "nvt.xtc"] == "nvt"
