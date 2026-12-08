@@ -19,7 +19,7 @@ from textual.widgets.option_list import Option
 
 import environment
 import prep_pipeline as pp
-from environment import gromacs_environment, load_settings, save_user_setting
+from environment import gromacs_environment
 from home_tab import parse_command
 from ui_common import ConfirmDialog
 
@@ -277,12 +277,7 @@ class GromacsPrepPane(Horizontal):
                 yield RichLog(id="prep-log", max_lines=3000, wrap=False, markup=False)
 
     def on_mount(self) -> None:
-        self._render_steps(force=True)
-        last = load_settings().get("last_project_folder")
-        if last:
-            self.query_one("#prep-folder", Input).value = last
-            if (Path(last) / pp.META / "project.json").exists():
-                self._open_project(Path(last), quiet=True)
+        self._render_steps(force=True)  # every session starts blank: create or open a project folder
         self.load_forcefields()
         self._check_pdbfixer()
         self.set_interval(1.0, self._poll)
@@ -705,7 +700,6 @@ class GromacsPrepPane(Horizontal):
     def _use_workdir(self, folder: Path, created: bool) -> None:
         """A folder is open but has no project yet: the form is unlocked and Create sets it up."""
         self.workdir = folder
-        save_user_setting("last_project_folder", str(folder))
         self._mode_changed()
         create = self.query_one("#prep-create", Button)
         create.label, create.disabled = "Set up project", False
@@ -805,7 +799,6 @@ class GromacsPrepPane(Horizontal):
         project.refresh()
         self._fill_form(project.settings)
         self._mode_changed()
-        save_user_setting("last_project_folder", str(project.root))
         opened = Text(f"Opened {project.root}", style="green")
         if project.settings.mode == "readymade":
             opened.append(f"\n{project.settings.layout} system · {project.settings.forcefield}", style="dim")
