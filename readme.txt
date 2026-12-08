@@ -103,12 +103,16 @@ and Python packages: required, development and optional.
   - A missing package has an Install button; "Install all missing" installs them all
     into the Python running the dashboard.
   - "Refresh checks" (or Ctrl+R) scans again.
+  - The Status column says READY for an installed package and NOT INSTALLED for an
+    optional one that is missing (MISSING is kept for required packages).
   - Optional packages and what they add:
         pdbfixer     rebuild missing atoms and loops of fetched PDB structures
         parmed       force-field converter in the Tools tab
         matplotlib   charts (benchmark, energy plots, analysis PNGs)
         MDAnalysis   group pre-check before an analysis (skipped without it)
         biopython    reading and cleaning fetched PDB structures
+        pymbar       equilibration detection in the analysis statistical checks
+                     (without it a built-in version of the same criterion is used)
 
 3.2 GROMACS ON THIS MACHINE
 ---------------------------
@@ -459,8 +463,10 @@ Three structural analyses:
         project is open in GROMACS-TUI, its folder is filled in and searched when you
         open the tab.
   2 Analyses (one or more)
-        Tick RMSD, RMSF and/or Radius of gyration. Set the group for each (defaults
-        Backbone, C-alpha, Protein; with an index file, any group in it), the time
+        Tick RMSD, RMSF and/or Radius of gyration. Choose the group for each from its
+        drop-down (defaults Backbone, C-alpha, Protein). The list holds the run's own
+        groups (gmx make_ndx on the .tpr, saved as groups.ndx in each run folder so any
+        listed group works), or the groups of the index file chosen in card 3. Then the time
         window in ns (-1 = to the end), and "Make molecules whole first" (RMSD and
         radius of gyration; untick it if gmx stops with "inconsistent shifts over
         periodic boundaries", which happens when the trajectory holds fewer atoms

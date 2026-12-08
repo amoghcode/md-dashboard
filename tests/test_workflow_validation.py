@@ -110,3 +110,23 @@ def test_detection_pairs_trajectories_with_their_topology(tmp_path):
     assert topology_for(tmp_path / "a" / "md.xtc", found["tpr"]) == tmp_path / "md.tpr"
     labels = run_labels(found["traj"])
     assert labels[tmp_path / "a" / "md.xtc"] == "a_md" and labels[tmp_path / "nvt.xtc"] == "nvt"
+
+
+def test_installed_optional_package_is_ready_and_missing_one_not_installed():
+    from environment import _package_check
+    installed = _package_check("pytest", optional=True)
+    assert installed.status == "ready"
+    missing = _package_check("surely-not-a-real-package-xyz", optional=True)
+    assert missing.status == "not installed" and missing.install_spec
+
+
+def test_pymbar_is_listed_as_optional():
+    from environment import OPTIONAL_PACKAGES, OPTIONAL_PURPOSE
+    assert "pymbar" in OPTIONAL_PACKAGES and "pymbar" in OPTIONAL_PURPOSE
+
+
+def test_default_index_reports_gmx_failure(tmp_path):
+    import pytest
+    from workflow_ui import default_index
+    with pytest.raises(RuntimeError):
+        default_index(tmp_path / "missing.tpr", tmp_path / "out.ndx", ["false"])

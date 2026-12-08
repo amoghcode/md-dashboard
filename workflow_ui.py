@@ -477,6 +477,15 @@ def explain(kind: str, results: list[dict]) -> Text:
     return text
 
 
+def default_index(tpr: Path, target: Path, tokens: list[str]) -> Path:
+    """The run's default groups (gmx make_ndx on its .tpr) written to `target`."""
+    result = subprocess.run(tokens + ["make_ndx", "-f", str(tpr), "-o", str(target)], input="q\n",
+                            capture_output=True, text=True, timeout=120, env=gromacs_environment(tokens))
+    if result.returncode or not target.is_file():
+        raise RuntimeError((result.stderr.strip().splitlines() or ["gmx make_ndx failed"])[-1])
+    return target
+
+
 # --------------------------------------------------------------------------------------------- pane
 
 class AnalysisPane(Horizontal):
@@ -515,6 +524,8 @@ class AnalysisPane(Horizontal):
         self.stop_requested = False
         self.queue: list[dict] = []
         self.results: dict[str, list[dict]] = {}
+        self.group_cache: dict[str, tuple[list[str], Path | None, str]] = {}  # source -> (names, index made, note)
+        self.groups_source: str | None = None
 
     # -- layout
     def compose(self):
@@ -531,10 +542,12 @@ class AnalysisPane(Horizontal):
                 card.border_title = "2 · Analyses (one or more)"
                 for kind, (_, title, group, question, tool) in KINDS.items():
                     yield Checkbox(f"{title}: {question}  ({tool})", value=kind == "RMSD", id=f"an-kind-{kind}")
+                yield Static("Groups are read from the run (its .tpr, or the index file chosen in card 3).",
+                             classes="an-hint", id="an-groups-hint")
                 with Vertical(classes="an-grid"):
                     for kind, (_, title, group, _, _) in KINDS.items():
                         yield Static(f"{title} group")
-                        yield Input(value=group, id=f"an-group-{kind}")
+                        yield Select([], prompt="find files first", id=f"an-group-{kind}")
                     yield Static("Start (ns)")
                     yield Input(value="0", id="an-begin")
                     yield Static("End (ns, -1 = all)")
@@ -702,9 +715,72 @@ class AnalysisPane(Horizontal):
         if not out.value.strip() or out.value.strip().endswith("/analysis"):
             out.value = str(folder / "analysis")
         self._load_all_results()
+        self._load_groups()
         self._update()
 
     # -- the checklist and which cards are open
+    @on(SelectionList.SelectedChanged, "#an-trajs")
+    @on(Select.Changed, "#an-topology")
+    @on(Select.Changed, "#an-index")
+    def _group_source_changed(self) -> None:
+        self._load_groups()
+
+    def _group_source(self) -> tuple[str, str] | None:
+        """Where the group list comes from: ("ndx", file) or ("tpr", file) of the first selected trajectory."""
+        index = self._q("#an-index", Select).value
+        if index:
+            return "ndx", str(index)
+        trajs = self.chosen_trajs()
+        tpr = self.topology(trajs[0]) if trajs else (self.found["tpr"][0] if self.found["tpr"] else None)
+        return ("tpr", str(tpr)) if tpr else None
+
+    def _load_groups(self) -> None:
+        source = self._group_source()
+        if not source:
+            return
+        if source[1] in self.group_cache:
+            self._show_groups(source[1])
+        else:
+            self._q("#an-groups-hint", Static).update(f"Reading groups from {Path(source[1]).name}…")
+            self._groups_worker(source, self.app.gromacs_command_text())
+
+    @work(thread=True, exclusive=True, group="an-groups", exit_on_error=False)
+    def _groups_worker(self, source: tuple[str, str], command: str) -> None:
+        kind, path = source
+        names, made, note = [], None, ""
+        try:
+            if kind == "ndx":
+                from analysis_backend.gmx_options import read_index_groups
+                names = list(read_index_groups(path))
+            else:  # gmx make_ndx lists the default groups of the run
+                import tempfile
+                made = Path(tempfile.mkdtemp(prefix="md-dashboard-groups-")) / f"{Path(path).stem}.ndx"
+                default_index(Path(path), made, shlex.split(command))
+                from analysis_backend.gmx_options import read_index_groups
+                names = list(read_index_groups(str(made)))
+        except Exception as error:  # noqa: BLE001 - fall back to the standard names
+            names, made = ["System", "Protein", "Protein-H", "C-alpha", "Backbone", "MainChain", "SideChain"], None
+            note = f"Could not read the groups ({error}); standard groups listed."
+        self.group_cache[path] = (names, made, note)
+        self.app.call_from_thread(self._show_groups, path)
+
+    def _show_groups(self, path: str) -> None:
+        names, made, note = self.group_cache[path]
+        self.groups_source = path
+        for kind, (_, _, default, _, _) in KINDS.items():
+            select = self._q(f"#an-group-{kind}", Select)
+            current = select.value
+            select.set_options([(name, name) for name in names])
+            if current in names:
+                select.value = current
+            elif default in names:
+                select.value = default
+        where = "index file" if not made and not note else ".tpr"
+        self._q("#an-groups-hint", Static).update(
+            Text(note, style="yellow") if note else
+            f"{len(names)} groups from the {where} {Path(path).name}.")
+        self._update()
+
     @on(Checkbox.Changed)
     @on(SelectionList.SelectedChanged)
     @on(Select.Changed)
@@ -724,8 +800,8 @@ class AnalysisPane(Horizontal):
             missing.append("2 · tick at least one analysis")
         else:
             for kind in kinds:
-                if not self._q(f"#an-group-{kind}", Input).value.strip():
-                    missing.append(f"2 · give the {KINDS[kind][1]} group")
+                if self._q(f"#an-group-{kind}", Select).value in (Select.BLANK, None):
+                    missing.append(f"2 · choose the {KINDS[kind][1]} group")
             try:
                 begin, end = float(self._q("#an-begin", Input).value), float(self._q("#an-end", Input).value)
                 if begin < 0 or (end != -1 and end <= begin):
@@ -922,7 +998,8 @@ class AnalysisPane(Horizontal):
             "begin": self._q("#an-begin", Input).value.strip(), "end": self._q("#an-end", Input).value.strip(),
             "pbc": self._q("#an-pbc", Checkbox).value,
             "formats": self.chosen("an-data", DATA_FORMATS), "plots": self.chosen("an-plotfmt", PLOT_FORMATS),
-            "groups": {k: self._q(f"#an-group-{k}", Input).value.strip() for k in KINDS},
+            "groups": {k: str(self._q(f"#an-group-{k}", Select).value) for k in KINDS},
+            "group_index": {src: str(ndx) for src, (_, ndx, _) in self.group_cache.items() if ndx},
             "batch": uuid.uuid4().hex[:10],
         }
         self._run_queue(jobs, settings, self.app.gromacs_command_text())
@@ -1020,8 +1097,19 @@ class AnalysisPane(Horizontal):
         call = self.app.call_from_thread
         folder: Path = job["folder"]
         folder.mkdir(parents=True, exist_ok=True)
+        index = settings["index"]
+        if not index:  # the run's own default groups, so any listed group works
+            made = settings["group_index"].get(str(job["tpr"]))
+            try:
+                if made and Path(made).is_file():
+                    shutil.copy2(made, folder / "groups.ndx")
+                else:
+                    default_index(job["tpr"], folder / "groups.ndx", tokens)
+                index = str(folder / "groups.ndx")
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                call(self._log, [f"Could not make the default index ({error}); using standard group names."])
         request = {"mode": job["kind"], "command": tokens, "topology": str(job["tpr"]),
-                   "trajectory": str(job["traj"]), "index": settings["index"],
+                   "trajectory": str(job["traj"]), "index": index,
                    "group": settings["groups"][job["kind"]], "begin": settings["begin"], "end": settings["end"],
                    "pbc": settings["pbc"], "formats": settings["formats"], "plots": settings["plots"],
                    "batch": settings["batch"], "destination": str(folder.parent)}

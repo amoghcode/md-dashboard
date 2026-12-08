@@ -17,6 +17,7 @@ STATUS_STYLE = {
     "missing": "bold red",
     "action": "bold yellow",
     "optional": "yellow",
+    "not installed": "yellow",
     "info": "cyan",
 }
 

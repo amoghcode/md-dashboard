@@ -17,11 +17,15 @@ from typing import Any, Sequence
 
 MINIMUM_PYTHON = (3, 10)
 DEVELOPMENT_PACKAGES = {"pytest"}
-OPTIONAL_PACKAGES = ("MDAnalysis", "biopython", "pdbfixer", "parmed", "matplotlib")
+OPTIONAL_PACKAGES = ("MDAnalysis", "biopython", "pdbfixer", "parmed", "matplotlib", "pymbar")
 OPTIONAL_PURPOSE = {
     "pdbfixer": "GROMACS-TUI 'Fetch': rebuilds missing atoms and loops in PDB structures (installs OpenMM).",
     "parmed": "Tools tab 'Force-field converter': AMBER / CHARMM / GROMACS system conversion.",
-    "matplotlib": "PNG plots: step checks and the Home 'Benchmark this machine' chart.",
+    "matplotlib": "PNG plots: step checks, analysis plots and the Home 'Benchmark this machine' chart.",
+    "pymbar": "Analysis statistical checks: equilibration detection (pymbar.timeseries, Chodera 2016); "
+              "without it a built-in version of the same criterion is used.",
+    "MDAnalysis": "Analysis: group pre-check before a run.",
+    "biopython": "GROMACS-TUI 'Fetch': reading and cleaning PDB structures.",
 }
 VERSION_PATTERN = re.compile(r"GROMACS version:\s*([^\s]+)", re.IGNORECASE)
 GPU_SUPPORT_PATTERN = re.compile(r"GPU support:\s*([^\r\n]+)", re.IGNORECASE)
@@ -586,7 +590,7 @@ def _package_check(name: str, *, optional: bool = False, spec: str | None = None
     except importlib.metadata.PackageNotFoundError:
         if optional:
             return EnvironmentCheck(
-                name, "optional", "Not installed; this package is optional."
+                name, "not installed", "Not installed; this package is optional."
                 + (f" Used by: {OPTIONAL_PURPOSE[name]}" if name in OPTIONAL_PURPOSE else ""), install_spec=spec or name
             )
         return EnvironmentCheck(
@@ -598,8 +602,8 @@ def _package_check(name: str, *, optional: bool = False, spec: str | None = None
         )
     return EnvironmentCheck(
         name,
-        "ready" if not optional else "optional",
-        f"Installed{f' ({version})' if version else ''}." + (" Optional package." if optional else "")
+        "ready",
+        f"Installed{f' ({version})' if version else ''}."
         + (f" Used by: {OPTIONAL_PURPOSE[name]}" if optional and name in OPTIONAL_PURPOSE else ""),
     )
 

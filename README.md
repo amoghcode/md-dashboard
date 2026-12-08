@@ -18,7 +18,9 @@ GROMACS molecular-dynamics simulations. A step-by-step tutorial for the whole to
   Install button), `apt-get` and `sudo` (used to install CMake and compilers), and an internet
   connection to PyPI, manual.gromacs.org, ftp.gromacs.org and mackerell.umaryland.edu (packages,
   latest GROMACS version, GROMACS source, CHARMM36 port). A missing tool is shown with what to do.
-- **Python packages**: required, development and optional packages with their status. Each missing
+- **Python packages**: required, development and optional packages with their status (READY when
+  installed; an optional package that is missing shows NOT INSTALLED). Optional: MDAnalysis, biopython,
+  pdbfixer, parmed, matplotlib, pymbar (equilibration detection; a built-in version is used without it). Each missing
   package has an **Install** button (pip, into the Python running the dashboard, using the version
   range in `requirements.txt`); **Install all missing** does them together.
 - **GROMACS on this machine**: the detected or saved `gmx`, its version and GPU support. Verify and
@@ -188,7 +190,8 @@ Laid out like GROMACS-TUI: numbered input cards on the left, checklist, progress
   frame count from the frame headers), `.ndx` and `.edr` are found up to three levels down. Starts from the
   project open in GROMACS-TUI.
 - **2 Analyses** (one or more): RMSD (`gmx rms`), RMSF (`gmx rmsf`), radius of gyration (`gmx gyrate`), each
-  with its group; shared time window and whole-molecule option.
+  with its group chosen from a drop-down of the run's groups (`gmx make_ndx` on the `.tpr`, or the chosen
+  index file); shared time window and whole-molecule option.
 - **3 Files**: one or more trajectories (the longest with a matching `.tpr` is preselected); each is paired
   with the `.tpr` of the same name (`.partNNNN` stripped), or one chosen `.tpr`; optional index.
 - **4 Data output**: `.csv`, `.tsv`, `.xvg`. **5 Plot output**: `.png` (300 dpi), `.svg`, `.pdf`, `.html`.
