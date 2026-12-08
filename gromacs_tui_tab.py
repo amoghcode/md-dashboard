@@ -75,7 +75,11 @@ class GromacsPrepPane(Horizontal):
     #prep-mode { width: 100%; height: auto; }
     #prep-prepared-fields, #prep-ready-fields { height: auto; display: none; }
     #prep-ready-structure-fields { height: auto; display: none; }
-    #prep-fetch-fields { height: auto; }
+    #prep-fetch-fields, #prep-import-fields, #prep-get-fields { height: auto; display: none; }
+    #prep-import-row { height: auto; }
+    #prep-import-path { width: 1fr; }
+    #prep-import-row Button { margin: 0 0 0 1; }
+    #prep-import-status { height: auto; }
     #prep-found-fields { height: auto; display: none; }
     #prep-fetch-row { height: auto; }
     #prep-fetch-row Input { width: 1fr; }
@@ -112,6 +116,7 @@ class GromacsPrepPane(Horizontal):
         self.forcefield_dirs: dict[str, Path] = {}
         self.detected: pp.ReadyMade | None = None
         self.workdir: Path | None = None  # folder created/opened that has no project yet
+        self.panel = ""  # "import" or "fetch": which way of adding files is open
         self.stop_requested: tuple[str, float] | None = None  # (step, time) of the last Stop press
         self.filling_structures = False
 
@@ -170,8 +175,20 @@ class GromacsPrepPane(Horizontal):
                     with Vertical(id="prep-found-fields"):
                         yield Static("Structures found in the project folder", classes="field-label")
                         yield Select([], id="prep-found", prompt="Choose a structure")
+                    with Vertical(id="prep-get-fields"):
+                        yield Static("Add files to the project folder", classes="field-label")
+                        with Horizontal(classes="prep-actions"):
+                            yield Button("Import", id="prep-import-show")
+                            yield Button("Fetch PDB", id="prep-fetch-show")
+                    with Vertical(id="prep-import-fields"):
+                        yield Static("Import: path of a structure file, or of a folder (e.g. structure + topology "
+                                     "+ .itp files). It is copied into the project folder.", classes="field-label")
+                        with Horizontal(id="prep-import-row"):
+                            yield Input(placeholder="/path/to/protein.pdb  or  D:\\data\\system", id="prep-import-path")
+                            yield Button("Import", id="prep-import", variant="primary")
+                        yield Static("", id="prep-import-status")
                     with Vertical(id="prep-fetch-fields"):
-                        yield Static("…or fetch it from the Protein Data Bank (saved in <project folder>/downloads)",
+                        yield Static("Fetch from the Protein Data Bank (saved in <project folder>/downloads)",
                                      classes="field-label")
                         with Horizontal(id="prep-fetch-row"):
                             yield Input(placeholder="PDB ID, e.g. 1L2Y", id="prep-pdbid")
@@ -279,6 +296,61 @@ class GromacsPrepPane(Horizontal):
         else:
             fix.value, fix.disabled = False, True
             fix.label = "Rebuild missing atoms (needs PDBFixer: install it on the Home tab)"
+
+    def _toggle_panel(self, name: str) -> None:
+        self.panel = "" if self.panel == name else name
+        self._mode_changed()
+        focus = {"import": "#prep-import-path", "fetch": "#prep-pdbid"}.get(self.panel)
+        if focus:
+            self.query_one(focus, Input).focus()
+
+    @on(Input.Submitted, "#prep-import-path")
+    def _import(self) -> None:
+        raw = self.query_one("#prep-import-path", Input).value.strip()
+        if not self.workdir or not raw:
+            self.app.notify("Enter the path of a file or folder to import.", severity="warning")
+            return
+        source = pp.user_path(raw)
+        if not source.exists():
+            self.query_one("#prep-import-status", Static).update(Text(f"{source} does not exist.", style="red"))
+            return
+        self.query_one("#prep-import", Button).disabled = True
+        self.query_one("#prep-import-status", Static).update(Text(f"Copying {source.name}…", style="dim"))
+        self._import_worker(source, self.workdir)
+
+    @work(thread=True, exclusive=True, group="prep-import")
+    def _import_worker(self, source: Path, folder: Path) -> None:
+        try:
+            outcome: tuple | str = pp.import_into(source, folder)
+        except (OSError, ValueError) as error:
+            outcome = str(error)
+        self.app.call_from_thread(self._imported, outcome)
+
+    def _imported(self, outcome) -> None:
+        self.query_one("#prep-import", Button).disabled = False
+        status = self.query_one("#prep-import-status", Static)
+        if isinstance(outcome, str):
+            status.update(Text(outcome, style="red"))
+            return
+        target, structures, topologies = outcome
+        text = Text(f"✓ Copied to {target}", style="green")
+        if topologies and self._mode() == "prepared":
+            self.query_one("#prep-topology", Input).value = str(topologies[0])
+            text.append(f"\nTopology set to {topologies[0].name}.", style="dim")
+        if len(structures) == 1:
+            self.query_one("#prep-structure", Input).value = str(structures[0])
+            self.query_one("#prep-found-fields").display = False
+            text.append(f"\nStructure set to {structures[0].name}. Check it, then press Set up project.", style="dim")
+        elif structures:
+            self.query_one("#prep-found", Select).set_options(
+                [(str(p.relative_to(self.workdir)), str(p)) for p in structures])
+            self.query_one("#prep-found-fields").display = True
+            text.append(f"\n{len(structures)} structures: choose one under Structure.", style="yellow")
+        else:
+            text.append("\nNo .pdb or .gro file in what was imported.", style="yellow")
+        if topologies and len(topologies) > 1 and self._mode() == "prepared":
+            text.append(f"\n{len(topologies)} .top files; check Topology.", style="yellow")
+        status.update(text)
 
     def _fetch(self) -> None:
         folder = self._folder()
@@ -405,7 +477,15 @@ class GromacsPrepPane(Horizontal):
         ready = mode == "readymade"
         self.query_one("#prep-prepared-fields").display = mode == "prepared"
         self.query_one("#prep-ignh").display = mode == "pdb"
-        self.query_one("#prep-fetch-fields").display = mode == "pdb" and not self.project
+        getting = bool(self.workdir) and not self.project and not ready
+        self.query_one("#prep-get-fields").display = getting
+        self.query_one("#prep-fetch-show").display = mode == "pdb"
+        if not getting:
+            self.panel = ""
+        elif mode != "pdb" and self.panel == "fetch":
+            self.panel = ""
+        self.query_one("#prep-import-fields").display = self.panel == "import"
+        self.query_one("#prep-fetch-fields").display = self.panel == "fetch"
         self.query_one("#prep-ready-fields").display = ready
         for widget_id in ("#prep-structure-fields", "#prep-ff-fields", "#prep-protocol-fields"):
             self.query_one(widget_id).display = not ready
@@ -577,7 +657,8 @@ class GromacsPrepPane(Horizontal):
             self.query_one(widget_id, Input).value = f"{value:g}" if isinstance(value, float) else str(value)
         self.query_one("#prep-solgroup", Input).value = s.solvent_group
         self._lock_inputs(True)
-        self.query_one("#prep-fetch-fields").display = False
+        for widget_id in ("#prep-get-fields", "#prep-import-fields", "#prep-fetch-fields"):
+            self.query_one(widget_id).display = False
 
     LOCKED_INPUTS = ("#prep-mode", "#prep-structure", "#prep-topology", "#prep-start", "#prep-source",
                      "#prep-ready-structure")
@@ -612,7 +693,7 @@ class GromacsPrepPane(Horizontal):
             return (f"{folder.name} looks like a CHARMM-GUI system. To run it, choose 'Ready-made system "
                     "folder' and enter it as the source; the project itself needs a separate folder.")
         if not found:
-            return "No .pdb or .gro file here yet: Fetch one from the PDB or enter a structure path."
+            return "No .pdb or .gro file here yet: add one with Import or Fetch PDB (under Starting point)."
         if self._mode() == "readymade":
             self.query_one("#prep-mode-pdb", RadioButton).value = True
         if len(found) == 1:
@@ -625,6 +706,7 @@ class GromacsPrepPane(Horizontal):
         """A folder is open but has no project yet: the form is unlocked and Create sets it up."""
         self.workdir = folder
         save_user_setting("last_project_folder", str(folder))
+        self._mode_changed()
         create = self.query_one("#prep-create", Button)
         create.label, create.disabled = "Set up project", False
         self.query_one("#prep-close", Button).disabled = False
@@ -634,9 +716,11 @@ class GromacsPrepPane(Horizontal):
 
     def _clear_inputs(self) -> None:
         """Blank every path and fetch field and return to the default starting point."""
-        for widget_id in ("#prep-structure", "#prep-topology", "#prep-source", "#prep-pdbid", "#prep-chains"):
+        for widget_id in ("#prep-structure", "#prep-topology", "#prep-source", "#prep-pdbid", "#prep-chains",
+                          "#prep-import-path"):
             self.query_one(widget_id, Input).value = ""
-        for widget_id in ("#prep-fetch-status", "#prep-detect"):
+        self.panel = ""
+        for widget_id in ("#prep-fetch-status", "#prep-detect", "#prep-import-status"):
             self.query_one(widget_id, Static).update("")
         self.query_one("#prep-found-fields").display = False
         self.query_one("#prep-ready-structure-fields").display = False
@@ -690,7 +774,7 @@ class GromacsPrepPane(Horizontal):
             self._preview_steps()
             self._use_workdir(folder, created=False)
             self.query_one("#prep-project-status", Static).update(Text(
-                f"Started over in {folder}. Choose a starting point and structure (or Fetch one), then press "
+                f"Started over in {folder}. Choose a starting point, add a structure (Import or Fetch PDB), then press "
                 "Set up project." + (f"\nOld step states archived in {pp.META}/{archive.name}." if archive else ""),
                 style="yellow"))
 
@@ -1064,6 +1148,9 @@ class GromacsPrepPane(Horizontal):
             "prep-open": lambda: self._folder() and self._open_project(self._folder()),
             "prep-create": self._create_project,
             "prep-fetch": self._fetch,
+            "prep-import": self._import,
+            "prep-import-show": lambda: self._toggle_panel("import"),
+            "prep-fetch-show": lambda: self._toggle_panel("fetch"),
             "prep-close": lambda: self._close_project("Closed. Steps still running (if any) carry on."),
             "prep-reset": self._start_over,
             "prep-save": self._save_settings,

@@ -132,3 +132,21 @@ def test_find_structures_and_ready_made_folders(tmp_path):
     assert sorted(p.name for p in pp.find_structures(tmp_path)) == ["a.pdb", "b.gro"]
     assert not pp.looks_ready_made(tmp_path)
     assert pp.looks_ready_made(_charmm_folder(tmp_path))
+
+
+def test_import_copies_files_and_folders(tmp_path):
+    project, src = tmp_path / "proj", tmp_path / "src"
+    (src / "sys" / "toppar").mkdir(parents=True)
+    project.mkdir()
+    (src / "p.pdb").write_text("END\n")
+    (src / "sys" / "conf.gro").write_text("x\n")
+    (src / "sys" / "topol.top").write_text("\n")
+    (src / "sys" / "toppar" / "a.itp").write_text("\n")
+    target, structures, tops = pp.import_into(src / "p.pdb", project)
+    assert target == project / "p.pdb" and structures == [target] and not tops
+    target, structures, tops = pp.import_into(src / "sys", project)
+    assert (project / "sys" / "toppar" / "a.itp").exists()
+    assert [p.name for p in structures] == ["conf.gro"] and [p.name for p in tops] == ["topol.top"]
+    assert pp.import_into(project / "p.pdb", project)[0] == (project / "p.pdb").resolve()  # already inside
+    with pytest.raises(ValueError):
+        pp.import_into(tmp_path, project)                 # a folder that contains the project

@@ -576,6 +576,28 @@ def find_structures(folder: Path) -> list[Path]:
     return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
+def import_into(source: Path, folder: Path) -> tuple[Path, list[Path], list[Path]]:
+    """Copy a file into `folder`, or a folder into `folder`/<its name>/ (keeping .itp includes beside
+    their topology). Returns (copied path, structures found, topologies found) in what was copied."""
+    source, folder = source.expanduser().resolve(), folder.expanduser().resolve()
+    if source == folder or folder in source.parents:
+        target = source  # already inside the project folder: nothing to copy
+    elif source.is_dir():
+        if source in folder.parents:
+            raise ValueError("Cannot import a folder that contains the project folder.")
+        target = folder / source.name
+        shutil.copytree(source, target, dirs_exist_ok=True)
+    elif source.is_file():
+        target = folder / source.name
+        shutil.copy2(source, target)
+    else:
+        raise ValueError(f"{source} is not a file or folder.")
+    files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
+    structures = sorted(p for p in files if p.suffix.lower() in STRUCTURE_SUFFIXES)
+    topologies = sorted(p for p in files if p.suffix.lower() == ".top")
+    return target, structures, topologies
+
+
 def looks_ready_made(folder: Path) -> bool:
     return any(base.is_dir() and (base / "topol.top").is_file() and any(base.glob("step*_input*.gro"))
                for base in (folder, folder / "gromacs"))
