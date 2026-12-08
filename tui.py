@@ -39,6 +39,7 @@ def build_environment_view(report: EnvironmentReport) -> Group:
     sections = [
         Panel(system, title="Environment overview", border_style="cyan"),
         render_checks(tuple(checks), "System checks"),
+        *([render_checks(report.system_tools, "System tools")] if report.system_tools else []),
         render_checks(report.required_packages, "Required Python packages"),
     ]
     if report.development_packages:

@@ -82,6 +82,67 @@ class EnvironmentReport:
     gmxlib: str | None
     gmxdata: str | None
     wsl_check: EnvironmentCheck | None
+    system_tools: tuple[EnvironmentCheck, ...] = ()
+
+
+# Hosts the dashboard downloads from: Python packages, GROMACS sources, force-field ports.
+INTERNET_HOSTS = (("pypi.org", "Python packages"), ("manual.gromacs.org", "latest GROMACS version"),
+                  ("ftp.gromacs.org", "GROMACS source"), ("mackerell.umaryland.edu", "CHARMM36 force field"))
+
+
+def _reachable(host: str, timeout: float = 3.0) -> bool:
+    import socket
+    try:
+        with socket.create_connection((host, 443), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def system_tool_checks(
+    *,
+    python: str = sys.executable,
+    which=shutil.which,
+    run=subprocess.run,
+    reachable=_reachable,
+    is_root: bool | None = None,
+) -> tuple[EnvironmentCheck, ...]:
+    """Tools the dashboard itself relies on outside Python packages: pip and apt-get/sudo for the Install
+    buttons, and an internet connection for every download."""
+    checks = []
+    try:
+        result = run([python, "-m", "pip", "--version"], check=False, capture_output=True, text=True, timeout=30)
+        pip_ok, pip_out = result.returncode == 0, (result.stdout or "").split(" from ")[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        pip_ok, pip_out = False, ""
+    checks.append(EnvironmentCheck(
+        "pip", "ready" if pip_ok else "missing",
+        pip_out or "pip is not available for this Python.",
+        None if pip_ok else "The package Install buttons need pip: run 'sudo apt-get install python3-pip', or "
+                            "create a venv with 'python3 -m venv .venv' (needs python3-venv).",
+    ))
+    if platform.system() == "Linux":
+        apt = which("apt-get")
+        checks.append(EnvironmentCheck(
+            "apt-get", "ready" if apt else "missing",
+            apt or "not found (the system-package Install buttons support Debian and Ubuntu).",
+            None if apt else "Install CMake and a C/C++ compiler with your distribution's package manager.",
+        ))
+        root = (os.geteuid() == 0) if is_root is None else is_root
+        sudo = which("sudo")
+        checks.append(EnvironmentCheck(
+            "sudo", "ready" if (sudo or root) else "missing",
+            "running as root" if root else (sudo or "not found"),
+            None if (sudo or root) else "System packages cannot be installed from the dashboard without sudo.",
+        ))
+    up = [(host, label) for host, label in INTERNET_HOSTS if reachable(host)]
+    down = [f"{label} ({host})" for host, label in INTERNET_HOSTS if (host, label) not in up]
+    checks.append(EnvironmentCheck(
+        "Internet", "ready" if not down else "missing",
+        "reaches " + ", ".join(label for _, label in up) if not down else "cannot reach " + ", ".join(down),
+        None if not down else "Downloads (packages, GROMACS, force fields) need these sites.",
+    ))
+    return tuple(checks)
 
 
 def _linux_gromacs_install_plan(
@@ -726,6 +787,7 @@ def inspect_environment() -> EnvironmentReport:
         gmxlib=os.environ.get("GMXLIB"),
         gmxdata=os.environ.get("GMXDATA"),
         wsl_check=wsl_check,
+        system_tools=system_tool_checks(),
     )
 
 
@@ -748,7 +810,8 @@ def main() -> None:
 
     print(f"Operating system: {report.operating_system}")
     print(f"Python: {report.python_check.status.upper()} — {report.python_check.detail}")
-    for check in (*report.required_packages, *report.development_packages, *report.optional_packages):
+    for check in (*report.system_tools, *report.required_packages, *report.development_packages,
+                  *report.optional_packages):
         print(f"{check.name}: {check.status.upper()} — {check.detail}")
     print(f"GROMACS: {report.gromacs_check.status.upper()} — {report.gromacs_check.detail}")
     print(f"Settings: {report.config_path}")

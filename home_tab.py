@@ -90,7 +90,8 @@ def create_project_venv() -> str:
 
 
 def package_sections(report: EnvironmentReport) -> list[tuple[str, tuple[EnvironmentCheck, ...]]]:
-    sections = [("Required Python packages", report.required_packages)]
+    sections = [("System tools", report.system_tools)] if report.system_tools else []
+    sections.append(("Required Python packages", report.required_packages))
     if report.development_packages:
         sections.append(("Development packages", report.development_packages))
     if report.optional_packages:

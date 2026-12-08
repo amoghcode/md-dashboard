@@ -12,6 +12,10 @@ GROMACS molecular-dynamics simulations. It has five tabs:
 
 ## Home tab
 
+- **System tools**: what the dashboard needs outside Python packages — `pip` (used by every package
+  Install button), `apt-get` and `sudo` (used to install CMake and compilers), and an internet
+  connection to PyPI, manual.gromacs.org, ftp.gromacs.org and mackerell.umaryland.edu (packages,
+  latest GROMACS version, GROMACS source, CHARMM36 port). A missing tool is shown with what to do.
 - **Python packages**: required, development and optional packages with their status. Each missing
   package has an **Install** button (pip, into the Python running the dashboard, using the version
   range in `requirements.txt`); **Install all missing** does them together.
