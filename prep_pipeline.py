@@ -87,8 +87,9 @@ class Settings:
     family: str = ""                  # charmm | amber | opls | gromos | generic
     box_type: str = "dodecahedron"
     box_distance: float = 1.0
-    salt: str = "NaCl"
+    salt: str = "NaCl"                # main salt: also neutralises the system
     concentration: float = 0.15
+    extra_salts: list = field(default_factory=list)  # [[salt, molar], ...] added before the main salt
     neutralize: bool = True
     solvent_group: str = "SOL"
     temperature: float = 300.0
@@ -98,6 +99,7 @@ class Settings:
     npt_ps: float = 100.0
     md_ns: float = 10.0
     device: str = "auto"              # auto | cpu | gpu
+    threads: str = "auto"             # CPU threads for mdrun: auto | N | RxT (thread-MPI ranks x OpenMP)
     maxwarn: int = 0
     seed: int = field(default_factory=lambda: random.randint(1, 2**31 - 1))
     # Ready-made systems (CHARMM-GUI or the md-dashboard layout): run their own MDPs in order.
@@ -105,11 +107,45 @@ class Settings:
     layout: str = ""                  # CHARMM-GUI | md-dashboard
     index: str = ""                   # index file in the project, passed to grompp -n
     stages: list = field(default_factory=list)   # dicts: key title kind tool summary coords ref cpt
+    configured: bool = False          # simulation settings saved (MDPs written): steps may run
 
     @classmethod
     def from_dict(cls, data: dict) -> "Settings":
         known = {f.name for f in fields(cls)}
+        data = {"configured": True, **data}  # projects made before this flag were configured at creation
         return cls(**{k: v for k, v in data.items() if k in known})
+
+    def salts(self) -> list[tuple[str, float]]:
+        """Salts in the order genion adds them: extra salts first, the main (neutralising) salt last."""
+        extra = [(str(name), float(conc)) for name, conc in self.extra_salts if float(conc) > 0]
+        return extra + [(self.salt, float(self.concentration))]
+
+
+def _copy(source: Path, target: Path) -> None:
+    """copy2 that does nothing when the file is already in place (e.g. picked from the project folder)."""
+    if source.resolve() != target.resolve():
+        shutil.copy2(source, target)
+
+
+def thread_flags(threads: str, mpi: bool = False, pme_gpu: bool = False) -> str:
+    """mdrun options for a CPU-threads setting: auto (mdrun decides), N (one rank, N OpenMP threads) or
+    RxT (R thread-MPI ranks with T threads each). An MPI build (gmx_mpi) takes its ranks from mpirun, so
+    only -ntomp is set; PME on the GPU with several ranks needs one separate PME rank (-npme 1)."""
+    text = str(threads if threads is not None else "auto").strip().lower().replace("×", "x") or "auto"
+    if text == "auto":
+        return ""
+    match = re.fullmatch(r"(?:(\d+)x)?(\d+)", text)
+    if not match or int(match.group(2)) < 1 or (match.group(1) and int(match.group(1)) < 1):
+        raise ValueError(f"CPU threads '{threads}': use auto, a number (8) or ranks x threads (2x8).")
+    ranks, per_rank = int(match.group(1) or 1), int(match.group(2))
+    if ranks * per_rank > 4 * (os.cpu_count() or 1):
+        raise ValueError(f"CPU threads '{threads}': {ranks * per_rank} threads is far more than this machine's "
+                         f"{os.cpu_count()} CPUs.")
+    if mpi:
+        if ranks > 1:
+            raise ValueError("CPU threads: with an MPI build (gmx_mpi) set ranks with mpirun; give one number here.")
+        return f" -ntomp {per_rank} -pin on"
+    return f" -ntmpi {ranks} -ntomp {per_rank}" + (" -npme 1" if ranks > 1 and pme_gpu else "") + " -pin on"
 
 
 def forcefield_family(name: str) -> str:
@@ -251,7 +287,11 @@ def solvent_box(water: str) -> str:
     return "spc216.gro"
 
 
-ION_NAMES = {"NA": ("NA", "SOD", "NA+", "Na+", "Na"), "K": ("K", "POT", "K+"), "CL": ("CL", "CLA", "CL-", "Cl-", "Cl")}
+ION_NAMES = {"NA": ("NA", "SOD", "NA+", "Na+", "Na"), "K": ("K", "POT", "K+"), "CL": ("CL", "CLA", "CL-", "Cl-", "Cl"),
+             "MG": ("MG", "MG2+", "Mg2+", "Mg"), "CA": ("CAL", "CA", "CA2+", "Ca2+", "Ca")}
+# salt -> (cation key, cation charge, anion key, anion charge)
+SALTS = {"NaCl": ("NA", 1, "CL", -1), "KCl": ("K", 1, "CL", -1),
+         "MgCl2": ("MG", 2, "CL", -1), "CaCl2": ("CA", 2, "CL", -1)}
 
 
 def molecule_types(folders: Sequence[Path]) -> set[str]:
@@ -270,11 +310,11 @@ def molecule_types(folders: Sequence[Path]) -> set[str]:
 
 
 def ion_names(salt: str, folders: Sequence[Path]) -> tuple[str | None, str | None]:
-    """Cation and anion molecule names the force field defines for NaCl or KCl."""
+    """Cation and anion molecule names the force field defines for a salt in SALTS."""
     available = molecule_types(folders)
-    cation_key = "K" if salt.upper() == "KCL" else "NA"
+    cation_key, _, anion_key, _ = SALTS.get(salt, SALTS["NaCl"])
     pick = lambda key: next((n for n in ION_NAMES[key] if n in available), None)  # noqa: E731
-    return pick(cation_key), pick("CL")
+    return pick(cation_key), pick(anion_key)
 
 
 def copy_includes(topology: Path, destination: Path) -> list[str]:
@@ -295,7 +335,7 @@ def copy_includes(topology: Path, destination: Path) -> list[str]:
             target = destination / relative
             if candidate not in seen:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(candidate, target)
+                _copy(candidate, target)
                 copied.append(str(relative))
                 queue.append(candidate)
     return copied
@@ -338,6 +378,303 @@ def topology_molecules(top_file: Path) -> list[tuple[str, int]]:
         if len(parts) >= 2 and parts[1].isdigit():
             molecules.append((parts[0], int(parts[1])))
     return molecules
+
+
+def user_path(text: str) -> Path:
+    """A path typed by the user. Accepts quotes, ~ and Windows paths (D:\\x -> /mnt/d/x under WSL)."""
+    raw = text.strip().strip('"').strip("'")
+    match = re.match(r"^([A-Za-z]):(?:[\\/](.*))?$", raw)  # D:\x, D:/x or just D:
+    if match and Path("/mnt").is_dir():
+        raw = f"/mnt/{match.group(1).lower()}/" + (match.group(2) or "").replace("\\", "/")
+    # WSL mounts drives in lower case: /mnt/D/x -> /mnt/d/x
+    drive = re.match(r"^/mnt/([A-Z])(/.*)?$", raw)
+    if drive and not Path(f"/mnt/{drive.group(1)}").exists() and Path(f"/mnt/{drive.group(1).lower()}").is_dir():
+        raw = f"/mnt/{drive.group(1).lower()}" + (drive.group(2) or "")
+    return Path(raw).expanduser()
+
+
+def topology_atom_count(top_file: Path) -> int | None:
+    """Atoms the topology expects: [ molecules ] counts x atoms per [ moleculetype ], reading the
+    files it #includes beside it. None if a molecule type cannot be found (e.g. in the GROMACS data dir)."""
+    sizes: dict[str, int] = {}
+    queue, seen = [top_file.resolve()], set()
+    while queue:
+        current = queue.pop()
+        if current in seen or not current.is_file():
+            continue
+        seen.add(current)
+        text = current.read_text(errors="replace")
+        name, section = None, ""
+        for line in text.splitlines():
+            line = line.split(";")[0].strip()
+            if not line or line.startswith("#"):
+                continue
+            header = re.match(r"\[\s*(\w+)\s*\]", line)
+            if header:
+                section = header.group(1).lower()
+                continue
+            if section == "moleculetype":
+                name = line.split()[0]
+                sizes.setdefault(name, 0)
+                section = "moleculetype-done"
+            elif section == "atoms" and name:
+                sizes[name] += 1
+        queue += [(current.parent / inc).resolve() for inc in topology_includes(current)]
+    total = 0
+    for molecule, count in topology_molecules(top_file):
+        if molecule not in sizes:
+            return None
+        total += sizes[molecule] * count
+    return total or None
+
+
+# ------------------------------------------------------------------ fetch from the PDB
+
+RCSB_DOWNLOAD = "https://files.rcsb.org/download/{id}.pdb"
+RCSB_ENTRY = "https://data.rcsb.org/rest/v1/core/entry/{id}"
+WATER_NAMES = {"HOH", "WAT", "SOL", "TIP3", "DOD"}
+SOLVENT_MOLECULES = ("SOL", "TIP3", "TIP4", "TIP5", "SPC", "WAT", "HOH")
+
+
+def water_group(top_file: Path, wanted: str) -> str:
+    """Name genion must replace: `wanted` if the topology has that molecule, otherwise the water
+    molecule solvate added (SOL for most force fields, TIP3 for CHARMM36). Falls back to `wanted`."""
+    molecules = [name for name, _ in topology_molecules(top_file)] if top_file.is_file() else []
+    if wanted in molecules:
+        return wanted
+    waters = [name for name in molecules if name.upper() in SOLVENT_MOLECULES]
+    return waters[-1] if waters else wanted
+# Modified residues stored as HETATM inside protein chains, mapped to the standard residue
+# (atom renames as needed). Removing them would break the chain.
+MODIFIED_RESIDUES = {"MSE": ("MET", {"SE": "SD"})}
+
+
+@dataclass
+class PdbFetch:
+    path: Path                 # the file to use (cleaned if asked)
+    raw: Path                  # the file as downloaded
+    title: str = ""
+    method: str = ""
+    resolution: float | None = None
+    chains: list[str] = field(default_factory=list)
+    removed: dict[str, int] = field(default_factory=dict)   # residue name -> count removed
+    notes: list[str] = field(default_factory=list)
+
+
+def _http_get(url: str, timeout: float = 30.0) -> bytes:
+    import urllib.request
+    request = urllib.request.Request(url, headers={"User-Agent": "md-dashboard"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def fetch_pdb(pdb_id: str, destination: Path, protein_only: bool = True, chains: Sequence[str] = (),
+              get=_http_get) -> PdbFetch:
+    """Download PDB entry `pdb_id` (legacy .pdb format) from RCSB into `destination`. With protein_only,
+    also write <ID>_clean.pdb: first model, alternate locations reduced to A, waters/ligands/ions
+    (HETATM) removed, and only the listed chains kept."""
+    import urllib.error
+    code = pdb_id.strip().upper()
+    if not re.fullmatch(r"[0-9][A-Z0-9]{3}", code):
+        raise ValueError(f"'{pdb_id}' is not a PDB ID (four characters, e.g. 1L2Y).")
+    destination.mkdir(parents=True, exist_ok=True)
+    try:
+        data = get(RCSB_DOWNLOAD.format(id=code))
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise ValueError(f"{code}: no .pdb file at RCSB. The entry may not exist, or it is too large for "
+                             "the PDB format (mmCIF only), which pdb2gmx cannot read.") from None
+        raise ValueError(f"{code}: download failed (HTTP {error.code}).") from None
+    except (urllib.error.URLError, OSError) as error:
+        raise ValueError(f"{code}: cannot reach files.rcsb.org ({getattr(error, 'reason', error)}).") from None
+    raw = destination / f"{code}.pdb"
+    raw.write_bytes(data)
+    result = PdbFetch(path=raw, raw=raw)
+    try:
+        entry = json.loads(get(RCSB_ENTRY.format(id=code), timeout=15))
+        result.title = entry.get("struct", {}).get("title", "")
+        result.method = ", ".join(e.get("method", "") for e in entry.get("exptl", []))
+        res = (entry.get("rcsb_entry_info") or {}).get("resolution_combined") or []
+        result.resolution = float(res[0]) if res else None
+    except Exception:  # the description is a nice-to-have
+        pass
+    text = data.decode(errors="replace")
+    result.chains = sorted({line[21] for line in text.splitlines()
+                            if line.startswith("ATOM") and len(line) > 21 and line[21].strip()})
+    if not protein_only:
+        hetero = {line[17:20].strip() for line in text.splitlines() if line.startswith("HETATM")} - WATER_NAMES
+        if hetero:
+            result.notes.append("Contains " + ", ".join(sorted(hetero)) + ": pdb2gmx stops at residues its force "
+                                "field does not know; tick 'Protein only' or provide a topology for them.")
+        return result
+    wanted = {c.strip() for c in chains if c.strip()}
+    missing = wanted - set(result.chains)
+    if missing:
+        raise ValueError(f"{code} has no chain(s) {', '.join(sorted(missing))}; chains: {', '.join(result.chains)}.")
+    kept, models, altlocs, converted = [], 0, 0, {}
+    total_models = sum(1 for line in text.splitlines() if line.startswith("MODEL"))
+    for line in text.splitlines():
+        record = line[:6].strip()
+        if record == "MODEL":
+            models += 1
+            if models > 1:
+                break
+            continue
+        if record in ("ENDMDL", "END", "CONECT", "MASTER", "ANISOU"):
+            continue
+        if record == "HETATM":
+            name = line[17:20].strip()
+            if name not in MODIFIED_RESIDUES:
+                continue
+            standard, renames = MODIFIED_RESIDUES[name]
+            atom = line[12:16].strip()
+            new_atom = renames.get(atom, atom)
+            atom_field = f" {new_atom:<3}" if len(new_atom) < 4 else new_atom
+            element = "S" if atom == "SE" else line[76:78].strip()
+            line = ("ATOM  " + line[6:12] + atom_field + line[16:17] + f"{standard:>3}" + line[20:76]
+                    + f"{element:>2}" + line[78:])
+            converted.setdefault(name, set()).add((line[21], line[22:27]))
+            record = "ATOM"
+        if record in ("ATOM", "TER"):
+            if wanted and len(line) > 21 and line[21] not in wanted:
+                continue
+            if record == "ATOM" and len(line) > 16 and line[16] not in (" ", "A"):
+                altlocs += 1
+                continue
+            if record == "ATOM" and len(line) > 16:
+                line = line[:16] + " " + line[17:]
+            kept.append(line)
+        elif record == "CRYST1":
+            kept.append(line)
+        elif record == "SEQRES" and (not wanted or (len(line) > 11 and line[11] in wanted)):
+            for name, (standard, _) in MODIFIED_RESIDUES.items():  # keep it matching the converted residues
+                line = line[:19] + re.sub(rf"\b{name}\b", standard, line[19:])
+            kept.append(line)  # the full sequence: PDBFixer needs it to see missing residues
+    if not any(line.startswith("ATOM") for line in kept):
+        raise ValueError(f"{code}: no protein atoms left after cleaning.")
+    kept.append("END")
+    clean = destination / f"{code}_clean.pdb"
+    clean.write_text("\n".join(kept) + "\n")
+    result.path = clean
+    # HETATM counts are atoms; report residues
+    residues: dict[str, set] = {}
+    for line in text.splitlines():
+        if line.startswith("HETATM"):
+            residues.setdefault(line[17:20].strip(), set()).add((line[21], line[22:27]))
+    result.removed = {name: len(ids) for name, ids in residues.items() if name not in MODIFIED_RESIDUES}
+    for name, ids in converted.items():
+        result.notes.append(f"Converted {len(ids)} {name} to {MODIFIED_RESIDUES[name][0]} (kept in the chain).")
+    if total_models > 1:
+        result.notes.append(f"{total_models} models in the file (NMR); kept model 1.")
+    if altlocs:
+        result.notes.append(f"Dropped {altlocs} alternate-location atoms (kept location A).")
+    if wanted:
+        result.notes.append("Kept chain(s) " + ", ".join(sorted(wanted)) + ".")
+    result.notes += [f"Gap: {gap}." for gap in chain_gaps(clean)]
+    return result
+
+
+def chain_gaps(pdb: Path) -> list[str]:
+    """Internal breaks in each chain from residue numbering, e.g. 'chain A: residues 123-135 missing'.
+    pdb2gmx would join the residues on either side with one long bond."""
+    previous: dict[str, int] = {}
+    gaps = []
+    for line in pdb.read_text(errors="replace").splitlines():
+        if not line.startswith("ATOM") or len(line) < 27:
+            continue
+        chain = line[21]
+        try:
+            number = int(line[22:26])
+        except ValueError:
+            continue
+        last = previous.get(chain)
+        if last is not None and number > last + 1:
+            gaps.append(f"chain {chain.strip() or '-'}: residues {last + 1}-{number - 1} missing"
+                        if number - last > 2 else f"chain {chain.strip() or '-'}: residue {last + 1} missing")
+        previous[chain] = number
+    return gaps
+
+
+def pdbfixer_available() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("pdbfixer") is not None
+
+
+def repair_pdb(path: Path) -> tuple[Path, list[str]]:
+    """Rebuild missing heavy atoms and internal missing loops with PDBFixer (OpenMM), replace
+    non-standard residues by their standard parents, and write <name>_fixed.pdb. Missing residues
+    at chain ends are not built (floppy, invented tails). Hydrogens are left to pdb2gmx."""
+    from pdbfixer import PDBFixer
+    from openmm.app import PDBFile
+    fixer = PDBFixer(filename=str(path))
+    fixer.findMissingResidues()
+    chains = list(fixer.topology.chains())
+    for key in list(fixer.missingResidues):
+        if key[1] == 0 or key[1] == len(list(chains[key[0]].residues())):
+            del fixer.missingResidues[key]
+    loops = {key: len(residues) for key, residues in fixer.missingResidues.items()}
+    fixer.findNonstandardResidues()
+    replaced = [f"{residue.name}{residue.id}->{standard}" for residue, standard in fixer.nonstandardResidues]
+    fixer.replaceNonstandardResidues()
+    fixer.findMissingAtoms()
+    atoms = {f"{residue.name}{residue.id}": len(missing) for residue, missing in fixer.missingAtoms.items()}
+    fixer.addMissingAtoms()
+    out = path.with_name(path.stem.removesuffix("_clean") + "_fixed.pdb")
+    with open(out, "w") as handle:
+        PDBFile.writeFile(fixer.topology, fixer.positions, handle, keepIds=True)
+    notes = []
+    if atoms:
+        notes.append(f"Rebuilt {sum(atoms.values())} missing atoms in {len(atoms)} residues ("
+                     + ", ".join(list(atoms)[:6]) + (" …" if len(atoms) > 6 else "") + ").")
+    if loops:
+        notes.append(f"Built {sum(loops.values())} missing residues in {len(loops)} internal gap(s); "
+                     "check these loops before trusting them.")
+    if replaced:
+        notes.append("Replaced non-standard residues: " + ", ".join(replaced[:6]) + ".")
+    if not notes:
+        notes.append("PDBFixer found nothing missing.")
+    remaining = chain_gaps(out)
+    if remaining:
+        notes.append("Still missing (not rebuilt): " + "; ".join(remaining)
+                     + ". pdb2gmx will join across these gaps; check the structure.")
+    return out, notes
+
+
+STRUCTURE_SUFFIXES = (".pdb", ".gro", ".ent")
+
+
+def find_structures(folder: Path) -> list[Path]:
+    """Structure files in a folder and its downloads/ subfolder, newest first."""
+    found = [p for base in (folder, folder / "downloads") if base.is_dir()
+             for p in base.iterdir() if p.is_file() and p.suffix.lower() in STRUCTURE_SUFFIXES]
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def import_into(source: Path, folder: Path) -> tuple[Path, list[Path], list[Path]]:
+    """Copy a file into `folder`, or a folder into `folder`/<its name>/ (keeping .itp includes beside
+    their topology). Returns (copied path, structures found, topologies found) in what was copied."""
+    source, folder = source.expanduser().resolve(), folder.expanduser().resolve()
+    if source == folder or folder in source.parents:
+        target = source  # already inside the project folder: nothing to copy
+    elif source.is_dir():
+        if source in folder.parents:
+            raise ValueError("Cannot import a folder that contains the project folder.")
+        target = folder / source.name
+        shutil.copytree(source, target, dirs_exist_ok=True)
+    elif source.is_file():
+        target = folder / source.name
+        shutil.copy2(source, target)
+    else:
+        raise ValueError(f"{source} is not a file or folder.")
+    files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
+    structures = sorted(p for p in files if p.suffix.lower() in STRUCTURE_SUFFIXES)
+    topologies = sorted(p for p in files if p.suffix.lower() == ".top")
+    return target, structures, topologies
+
+
+def looks_ready_made(folder: Path) -> bool:
+    return any(base.is_dir() and (base / "topol.top").is_file() and any(base.glob("step*_input*.gro"))
+               for base in (folder, folder / "gromacs"))
 
 
 # ------------------------------------------------------------------ ready-made systems
@@ -467,6 +804,8 @@ class ReadyMade:
     family: str
     atoms: int | None
     notes: list[str]
+    candidates: list[tuple[str, int | None]] = field(default_factory=list)  # (file name, atoms)
+    expected_atoms: int | None = None  # what topol.top describes
 
 
 def _stage_order(stem: str) -> tuple[int, int]:
@@ -510,8 +849,30 @@ def _build_stages(base: Path, stems: list[str], init: str, titles: dict[str, str
     return stages
 
 
-def detect_ready_made(folder: Path) -> ReadyMade:
-    """Recognise a CHARMM-GUI GROMACS folder or the md-dashboard prepared layout."""
+def _structure_choice(base: Path, names: list[str], preferred: str, wanted: str | None,
+                      expected: int | None, notes: list[str]) -> tuple[str, list[tuple[str, int | None]]]:
+    """Pick the starting structure among several .gro files: the user's choice, else the one whose atom
+    count matches the topology, else `preferred`. Adds a note when the choice is ambiguous or mismatched."""
+    candidates = [(name, _gro_atoms_and_box(base / name)[0]) for name in names]
+    atoms = dict(candidates)
+    if wanted:
+        if wanted not in atoms:
+            raise ValueError(f"{wanted} is not in {base}.")
+        choice = wanted
+    else:
+        matching = [name for name, n in candidates if expected and n == expected]
+        choice = preferred if preferred in matching or not matching else matching[0]
+        if len(candidates) > 1:
+            notes.append(f"{len(candidates)} structures found; using {choice}. Choose another under Structure.")
+    if expected and atoms.get(choice) and atoms[choice] != expected:
+        notes.append(f"WARNING: {choice} has {atoms[choice]:,} atoms but topol.top describes {expected:,}; "
+                     "grompp will refuse it. Choose the structure that belongs to this topology.")
+    return choice, candidates
+
+
+def detect_ready_made(folder: Path, structure: str | None = None) -> ReadyMade:
+    """Recognise a CHARMM-GUI GROMACS folder or the md-dashboard prepared layout.
+    `structure` picks the starting .gro by file name when the folder holds several."""
     folder = folder.expanduser()
     if not folder.is_dir():
         raise ValueError(f"Not a folder: {folder}")
@@ -524,7 +885,12 @@ def detect_ready_made(folder: Path) -> ReadyMade:
         readme = base / "README"
         readme_text = readme.read_text(errors="replace") if readme.is_file() else ""
         init_match = re.search(r"^\s*set\s+init\s*=\s*(\S+)", readme_text, re.MULTILINE)
-        init = f"{init_match.group(1)}.gro" if init_match and (base / f"{init_match.group(1)}.gro").is_file()             else inputs[-1].name
+        init = f"{init_match.group(1)}.gro" if init_match and (base / f"{init_match.group(1)}.gro").is_file() \
+            else inputs[-1].name
+        stage_outputs = {f"{stem}.gro" for stem in mdps}
+        names = sorted({p.name for p in base.glob("*.gro")} - stage_outputs, key=lambda n: (_stage_order(n), n))
+        expected = topology_atom_count(base / "topol.top")
+        init, candidates = _structure_choice(base, names, init, structure, expected, notes)
         version = re.search(r"CHARMM-GUI[^\n]*?\bv(\d[\w.]*)", readme_text)
         if version:
             notes.append(f"CHARMM-GUI v{version.group(1)}")
@@ -538,15 +904,21 @@ def detect_ready_made(folder: Path) -> ReadyMade:
         atoms, _ = _gro_atoms_and_box(base / init)
         return ReadyMade("CHARMM-GUI", base, base / init, base / "topol.top",
                          base / "index.ndx" if (base / "index.ndx").is_file() else None,
-                         stages, forcefield, family, atoms, notes)
+                         stages, forcefield, family, atoms, notes, candidates, expected)
     if all((folder / name).is_file() for name in MD_DASHBOARD_LAYOUT):
-        stages = _build_stages(folder, ["em", "npt_eq", "npt_prod"], "box_mixed.gro",
+        notes: list[str] = []
+        outputs = {"em.gro", "npt_eq.gro", "npt_prod.gro"}
+        names = sorted({p.name for p in folder.glob("*.gro")} - outputs)
+        expected = topology_atom_count(folder / "system.top")
+        init, candidates = _structure_choice(folder, names, "box_mixed.gro", structure, expected, notes)
+        stages = _build_stages(folder, ["em", "npt_eq", "npt_prod"], init,
                                {"em": "Minimisation", "npt_eq": "NPT equilibration", "npt_prod": "Production"})
         forcefield, family = forcefield_of_topology(folder / "system.top")
-        atoms, _ = _gro_atoms_and_box(folder / "box_mixed.gro")
+        atoms = dict(candidates).get(init)
         index = folder / "index.ndx"
-        return ReadyMade("md-dashboard", folder, folder / "box_mixed.gro", folder / "system.top",
-                         index if index.is_file() else None, stages, forcefield, family, atoms, [])
+        return ReadyMade("md-dashboard", folder, folder / init, folder / "system.top",
+                         index if index.is_file() else None, stages, forcefield, family, atoms, notes,
+                         candidates, expected)
     found = sorted(p.name for p in folder.iterdir() if p.suffix in (".gro", ".top", ".mdp"))[:12]
     raise ValueError(
         "Not a recognised ready-made system. Expected a CHARMM-GUI download (the folder or its gromacs/ "
@@ -634,14 +1006,18 @@ class Project:
             (self.root / sub).mkdir(parents=True, exist_ok=True)
         if settings.mode == "readymade":
             done += self._create_ready_made(settings)
+            settings.configured = True  # a ready-made system brings its own MDPs
             self.save()
             return done
         structure = Path(settings.structure).expanduser()
         if not structure.is_file():
             raise ValueError(f"Structure file not found: {structure}")
+        for old in self.root.glob("input.*"):  # left by an earlier set-up of this folder (Start over)
+            if old.resolve() != structure.resolve():
+                old.unlink()
         if settings.mode == "pdb":
             target = self.root / f"input{structure.suffix.lower()}"
-            shutil.copy2(structure, target)
+            _copy(structure, target)
             done.append(f"Copied {structure.name} → {target.name}")
         else:
             topology = Path(settings.topology).expanduser()
@@ -655,9 +1031,9 @@ class Project:
                 target = self.root / f"input{structure.suffix.lower()}"
             else:
                 raise ValueError("Starting after the Box step needs a .gro structure (with its box vectors).")
-            shutil.copy2(structure, target)
+            _copy(structure, target)
             done.append(f"Copied {structure.name} → {target.name}")
-            shutil.copy2(topology, self.root / "topol.top")
+            _copy(topology, self.root / "topol.top")
             done.append(f"Copied {topology.name} → topol.top")
             copied = copy_includes(topology, self.root)
             if copied:
@@ -671,7 +1047,8 @@ class Project:
         return done
 
     def _create_ready_made(self, settings: Settings) -> list[str]:
-        system = detect_ready_made(Path(settings.source))
+        chosen = Path(settings.structure).name if settings.structure else None
+        system = detect_ready_made(Path(settings.source), chosen)
         done = [f"Detected a {system.layout} system in {system.folder} ({system.forcefield})."]
         shutil.copy2(system.structure, self.root / system.structure.name)
         shutil.copy2(system.topology, self.root / "topol.top")
@@ -800,6 +1177,8 @@ class Project:
         running = self.running_step()
         if running:
             return f"{self.step_by_key[running].title} is running."
+        if not self.settings.configured:
+            return "Save the simulation settings first (left panel: Save settings and write MDP files)."
         keys, by_key = self.step_keys, self.step_by_key
         for earlier in keys[: keys.index(key)]:
             status = self.display_status(earlier)
@@ -813,6 +1192,11 @@ class Project:
         return (self.step_by_key[key].mdrun and self.records[key].status == "stopped"
                 and (self.root / f"{key}.cpt").exists() and (self.root / f"{key}.tpr").exists())
 
+    def _input_file(self) -> Path | None:
+        """The structure copied in by create(); the newest input.* if several are left from older set-ups."""
+        found = sorted(self.root.glob("input.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        return found[0] if found else None
+
     # -- scripts
     def commands(self, key: str, gmx: Sequence[str], data_top: Path | None, resume: bool = False) -> list[str]:
         s = self.settings
@@ -820,45 +1204,60 @@ class Project:
         maxwarn = f" -maxwarn {int(s.maxwarn)}" if s.maxwarn else ""
         gpu = {"auto": "", "cpu": " -nb cpu -pme cpu -bonded cpu",
                "gpu": " -nb gpu -pme gpu -bonded gpu"}.get(s.device, "")
+        mpi = any(Path(part).name.endswith("_mpi") for part in gmx[:1])
+        cpu_threads = thread_flags(s.threads, mpi=mpi, pme_gpu=s.device == "gpu")
         if s.mode == "readymade":
-            return self._ready_made_commands(key, g, maxwarn, gpu, resume)
+            return self._ready_made_commands(key, g, maxwarn, gpu, resume, cpu_threads)
         if key == "topology":
-            source = next(self.root.glob("input.*"), None)
+            source = self._input_file()
             if not source:
                 raise ValueError("No input structure in the project; set up the project again.")
             ignh = " -ignh" if s.ignh else ""
             return [f"{g} pdb2gmx -f {shlex.quote(source.name)} -o processed.gro -p topol.top -i posre.itp "
                     f"-ff {shlex.quote(s.forcefield)} -water {shlex.quote(s.water)}{ignh}"]
         if key == "box":
-            source = "processed.gro" if (self.root / "processed.gro").exists() else \
-                next((p.name for p in self.root.glob("input.*")), "processed.gro")
+            # a prepared system starting at Box uses its own input; otherwise pdb2gmx's output
+            given = self._input_file() if s.mode == "prepared" and s.start_at == "box" else None
+            source = given.name if given else "processed.gro"
             return [f"{g} editconf -f {shlex.quote(source)} -o newbox.gro -c "
                     f"-d {s.box_distance:g} -bt {shlex.quote(s.box_type)}"]
         if key == "solvate":
             return [f"cp {META}/topol.after-box.top topol.top",
                     f"{g} solvate -cp newbox.gro -cs {solvent_box(s.water)} -o solv.gro -p topol.top"]
         if key == "ions":
-            cation, anion = ion_names(s.salt, self.forcefield_folders(data_top))
-            if not cation or not anion:
-                raise ValueError(f"Could not find {s.salt} ion names in the force field "
-                                 f"({s.forcefield or 'topology folder'}).")
-            neutral = " -neutral" if s.neutralize else ""
-            return [f"cp {META}/topol.after-solvate.top topol.top",
-                    f"{g} grompp -f mdp/ions.mdp -c solv.gro -p topol.top -o ions.tpr{maxwarn}",
-                    f"printf '%s\\n' {shlex.quote(s.solvent_group)} | {g} genion -s ions.tpr -o solv_ions.gro "
-                    f"-p topol.top -pname {cation} -nname {anion} -conc {s.concentration:g}{neutral}"]
+            group = water_group(self.meta / "topol.after-solvate.top", s.solvent_group)
+            folders = self.forcefield_folders(data_top)
+            commands = [f"cp {META}/topol.after-solvate.top topol.top"]
+            salts = s.salts()
+            coordinates = "solv.gro"
+            for index, (salt, molar) in enumerate(salts):
+                cation, anion = ion_names(salt, folders)
+                if not cation or not anion:
+                    raise ValueError(f"Could not find {salt} ion names in the force field "
+                                     f"({s.forcefield or 'topology folder'}).")
+                _, pq, _, nq = SALTS.get(salt, SALTS["NaCl"])
+                last = index == len(salts) - 1
+                output = "solv_ions.gro" if last else f"ions_{index + 1}.gro"
+                neutral = " -neutral" if last and s.neutralize else ""
+                charges = (f" -pq {pq}" if pq != 1 else "") + (f" -nq {nq}" if nq != -1 else "")
+                commands += [
+                    f"{g} grompp -f mdp/ions.mdp -c {coordinates} -p topol.top -o ions.tpr{maxwarn}",
+                    f"printf '%s\\n' {shlex.quote(group)} | {g} genion -s ions.tpr -o {output} "
+                    f"-p topol.top -pname {cation} -nname {anion}{charges} -conc {molar:g}{neutral}"]
+                coordinates = output
+            return commands
         step = STEP_BY_KEY[key]
         extract = [f"printf '%s\\n\\n' {term} | {g} energy -f {key}.edr -o checks/{key}_{term.lower()}.xvg"
                    for term in self.energy_terms(key)]
         if resume:
-            return [f"{g} mdrun -deffnm {key} -cpi {key}.cpt{gpu}", *extract]
+            return [f"{g} mdrun -deffnm {key} -cpi {key}.cpt{gpu}{cpu_threads}", *extract]
         coordinates = INPUT_COORDINATES[key]
         grompp = f"{g} grompp -f mdp/{step.mdp}.mdp -c {coordinates} -p topol.top -o {key}.tpr{maxwarn}"
         if key in ("nvt", "npt"):
             grompp += f" -r {coordinates}"
         if key in ("npt", "md"):
             grompp += f" -t {INPUT_COORDINATES[key].replace('.gro', '.cpt')}"
-        mdrun = f"{g} mdrun -deffnm {key}{'' if key == 'em' else gpu}"
+        mdrun = f"{g} mdrun -deffnm {key}{'' if key == 'em' else gpu}{cpu_threads}"
         return [grompp, mdrun, *extract]
 
     def energy_terms(self, key: str) -> list[str]:
@@ -873,13 +1272,14 @@ class Project:
         terms = ["Temperature"] + (["Pressure", "Density"] if pressure else [])
         return terms + (["Potential"] if step.kind == "prod" else [])
 
-    def _ready_made_commands(self, key: str, g: str, maxwarn: str, gpu: str, resume: bool) -> list[str]:
+    def _ready_made_commands(self, key: str, g: str, maxwarn: str, gpu: str, resume: bool,
+                             cpu_threads: str = "") -> list[str]:
         """The CHARMM-GUI README's commands for one stage, plus -t from the previous checkpoint."""
         stage = next(d for d in self.settings.stages if d["key"] == key)
         q = shlex.quote
         extract = [f"printf '%s\\n\\n' {term} | {g} energy -f {q(key)}.edr -o checks/{q(key)}_{term.lower()}.xvg"
                    for term in self.energy_terms(key)]
-        mdrun_flags = "" if stage["kind"] == "em" else gpu
+        mdrun_flags = ("" if stage["kind"] == "em" else gpu) + cpu_threads
         if resume:
             return [f"{g} mdrun -deffnm {q(key)} -cpi {q(key)}.cpt{mdrun_flags}", *extract]
         grompp = f"{g} grompp -f mdp/{q(key)}.mdp -c {q(stage['coords'])} -p topol.top -o {q(key)}.tpr"
@@ -938,13 +1338,39 @@ cp topol.top {META}/topol.after-{key}.top 2>/dev/null || true
             record.checks, record.metrics = [], {}
         self.save()
 
-    def stop(self, key: str) -> None:
+    def stop(self, key: str, force: bool = False) -> bool:
+        """SIGTERM the step's process group (mdrun checkpoints, then exits); SIGKILL with force.
+        A step whose process is already gone is marked stopped. Returns True if a signal was sent."""
         try:
             pid = int(self._pid_file(key).read_text().strip())
         except (OSError, ValueError):
-            return
-        if self._alive(key):
-            os.killpg(pid, signal.SIGTERM)
+            pid = None
+        if pid and self._alive(key):
+            try:
+                os.killpg(pid, signal.SIGKILL if force else signal.SIGTERM)
+                return True
+            except ProcessLookupError:
+                pass
+        record = self.records[key]
+        if record.status == "running":
+            record.status, record.finished = "stopped", time.time()
+            self.save()
+        return False
+
+    def start_over(self) -> Path | None:
+        """Forget this project's setup and step states so it can be set up again (new structure, force
+        field, ...). Files are kept; project.json is archived beside it. Refuses while a step runs."""
+        if any(self._alive(key) for key in self.records):
+            raise ValueError("A step is still running; stop it first.")
+        if not self.state_file.exists():
+            return None
+        archive = self.meta / f"project.{time.strftime('%Y%m%d-%H%M%S')}.json"
+        self.state_file.replace(archive)
+        for path in self.meta.glob("*.exit"):
+            path.unlink(missing_ok=True)
+        for path in self.meta.glob("*.pid"):
+            path.unlink(missing_ok=True)
+        return archive
 
 
 # --------------------------------------------------------------------------- checks
@@ -1032,6 +1458,17 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
             metrics["charge"] = charge
             add("info", f"Total charge {charge:+g} e; the Ions step neutralises it.")
         add("info", f"Force field {s.forcefield}, water {s.water}.")
+        long_bonds = sorted(set(re.findall(r"Long Bond \((\d+)-(\d+) = ([\d.]+) nm\)", log)))
+        if long_bonds:
+            first = long_bonds[0]
+            add("fail", f"{len(long_bonds)} bond(s) longer than normal, e.g. atoms {first[0]}-{first[1]} at "
+                        f"{float(first[2]):.2f} nm: a chain break (missing residues) was joined by one bond. "
+                        "Rebuild the gap (Fetch PDB with PDBFixer, or model it) before going on.")
+            metrics["long_bonds"] = len(long_bonds)
+        source = next(root.glob("input.pdb"), None)
+        if source:
+            for gap in chain_gaps(source):
+                add("warn", f"Input structure gap: {gap}.")
     elif key == "box":
         atoms, box = _gro_atoms_and_box(root / "newbox.gro")
         if box:
@@ -1043,21 +1480,31 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
             metrics["volume_nm3"] = float(volume[-1])
             add("info", f"Box volume {float(volume[-1]):.1f} nm³.")
     elif key == "solvate":
-        waters = dict(topology_molecules(root / "topol.top")).get(s.solvent_group)
+        group = water_group(root / "topol.top", s.solvent_group)
+        waters = dict(topology_molecules(root / "topol.top")).get(group)
         if waters:
             metrics["waters"] = waters
-            add("ok", f"Added {waters} {s.solvent_group} molecules ({solvent_box(s.water)}).")
+            add("ok", f"Added {waters} {group} molecules ({solvent_box(s.water)}).")
+            if group != s.solvent_group:
+                add("info", f"Water molecules are named {group} in this force field; Ions will use {group} "
+                            f"(not '{s.solvent_group}').")
         else:
-            add("warn", f"No '{s.solvent_group}' entry in [ molecules ]; check the solvent group name.")
+            add("warn", f"No water entry in [ molecules ]; check the solvent group name.")
     elif key == "ions":
         before = re.findall(r"System has non-zero total charge:\s*(-?\d+\.?\d*)", log)
-        added = re.search(r"Will try to add (\d+) (\S+) ions and (\d+) (\S+) ions", log)
-        if added:
-            n_pos, cation, n_neg, anion = int(added.group(1)), added.group(2), int(added.group(3)), added.group(4)
-            metrics.update(cations=n_pos, anions=n_neg, cation=cation, anion=anion)
-            add("ok", f"Added {n_pos} {cation} and {n_neg} {anion}.")
-            charge = float(before[-1]) if before else 0.0
-            final = charge + n_pos - n_neg
+        blocks = re.findall(r"Will try to add (\d+) (\S+) ions and (\d+) (\S+) ions", log)
+        if blocks:
+            salts = s.salts()[-len(blocks):] if len(s.salts()) >= len(blocks) else [(s.salt, 0)] * len(blocks)
+            charge = float(before[0]) if before else 0.0
+            final = charge
+            added_text = []
+            for (n_pos, cation, n_neg, anion), (salt, _) in zip(blocks, salts):
+                _, pq, _, nq = SALTS.get(salt, SALTS["NaCl"])
+                final += int(n_pos) * pq + int(n_neg) * nq
+                added_text.append(f"{n_pos} {cation} and {n_neg} {anion}")
+            n_pos, cation, n_neg, anion = blocks[-1]
+            metrics.update(cations=int(n_pos), anions=int(n_neg), cation=cation, anion=anion)
+            add("ok", "Added " + "; ".join(added_text) + ".")
             metrics["net_charge"] = final
             if s.neutralize and abs(final) > 1e-3:
                 add("fail", f"Net charge after ions is {final:+g} e (expected 0).")

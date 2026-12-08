@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import numpy as np
 import pandas as pd
 from dataclasses import dataclass, field
@@ -144,32 +145,84 @@ def remove_stale_outputs(xvg_path: str, csv_path: str) -> None:
                 pass
 
 def run_gromacs_command(cmd: List[str], log_prefix: str = "gmx", stdin_input: Optional[str] = None) -> str:
-    """Executes a GROMACS command via subprocess with error and timeout handling. Never returns fake results."""
+    """Run a GROMACS tool and return its stdout. Never returns fake results.
+
+    gmx's stderr (group prompts, notes and its "Reading frame N time T" progress) is not captured: it goes
+    straight to this process's stderr, which the Analysis screen shows live as the run's log. No time
+    limit: long trajectories take as long as they take, and the screen's Stop button ends the run."""
     cmd_str = " ".join(cmd)
-    print(f"[{log_prefix.upper()}] Executing: {cmd_str}")
+    print(f"[{log_prefix.upper()}] Executing: {cmd_str}", flush=True)
+    sys.stderr.flush()
     try:
-        result = subprocess.run(
-            cmd,
-            input=stdin_input,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=True,
-            timeout=300
-        )
+        result = subprocess.run(cmd, input=stdin_input, stdout=subprocess.PIPE, stderr=None, text=True, check=True)
         return result.stdout
     except FileNotFoundError:
-        error_msg = f"GROMACS binary 'gmx' not found on PATH. Execution FAILED for: {cmd_str}"
-        print(f"[{log_prefix.upper()}] ERROR: {error_msg}")
+        error_msg = f"GROMACS binary not found: {cmd[0]}. Execution FAILED for: {cmd_str}"
+        print(f"[{log_prefix.upper()}] ERROR: {error_msg}", flush=True)
         raise FileNotFoundError(error_msg)
-    except subprocess.TimeoutExpired:
-        error_msg = f"GROMACS command timed out (>300s): {cmd_str}"
-        print(f"[{log_prefix.upper()}] ERROR: {error_msg}")
-        raise TimeoutError(error_msg)
     except subprocess.CalledProcessError as e:
-        error_msg = f"GROMACS execution FAILED ({cmd_str}):\nSTDOUT:\n{e.stdout}\nSTDERR:\n{e.stderr}"
-        print(f"[{log_prefix.upper()}] ERROR: {error_msg}")
-        raise RuntimeError(error_msg)
+        raise RuntimeError(f"GROMACS execution FAILED ({cmd_str}), exit code {e.returncode}; gmx's own message "
+                           f"is in the log above.\nSTDOUT:\n{e.stdout}")
+
+
+def trajectory_span(path: str) -> Optional[Dict[str, float]]:
+    """First and last frame time (ps), the frame interval and an estimated frame count of an .xtc or .trr,
+    read from frame headers only (fast for any size). None when the format is not recognised."""
+    import struct
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as handle:
+            head = handle.read(1 << 20)
+            if path.lower().endswith(".xtc"):
+                magic, natoms = struct.unpack(">ii", head[:8])
+                if magic != 1995 or natoms <= 0:
+                    return None
+                marker = struct.pack(">ii", 1995, natoms)
+
+                def frames_in(block: bytes) -> List[float]:
+                    times, at = [], block.find(marker)
+                    while at >= 0:
+                        if at + 16 <= len(block):
+                            step, time = struct.unpack(">if", block[at + 8:at + 16])
+                            if step >= 0 and time == time:  # skip NaN look-alikes
+                                times.append(float(time))
+                        at = block.find(marker, at + 4)
+                    return times
+
+                first_times = frames_in(head)
+                handle.seek(max(0, size - (4 << 20)))
+                last_times = frames_in(handle.read())
+                if not first_times or not last_times:
+                    return None
+                first, last = first_times[0], max(last_times)
+                dt = first_times[1] - first_times[0] if len(first_times) > 1 else 0.0
+            elif path.lower().endswith(".trr"):
+                (magic,) = struct.unpack(">i", head[:4])
+                if magic != 1993:
+                    return None
+                sizes = struct.unpack(">13i", head[24:76])
+                box, vir, pres, x, v, f, natoms = sizes[2], sizes[3], sizes[4], sizes[7], sizes[8], sizes[9], sizes[10]
+                precision = 8 if (box and box == 72) or (x and natoms and x == natoms * 24) else 4
+                fmt = ">d" if precision == 8 else ">f"
+                header = 76 + 2 * precision
+                frame = header + sum(sizes[:10])
+                if frame <= header:
+                    return None
+                count = size // frame
+
+                def time_at(index: int) -> float:
+                    handle.seek(index * frame + 76)
+                    return struct.unpack(fmt, handle.read(precision))[0]
+
+                first, last = time_at(0), time_at(count - 1)
+                dt = time_at(1) - first if count > 1 else 0.0
+            else:
+                return None
+    except (OSError, struct.error, ValueError):
+        return None
+    frames = int(round((last - first) / dt)) + 1 if dt > 0 else 1
+    return {"first_ps": first, "last_ps": last, "dt_ps": dt, "frames": frames}
+
 
 def parse_xvg(xvg_path: str) -> pd.DataFrame:
     """Parses GROMACS .xvg file into DataFrame. Raises ValueError if missing, empty, or malformed."""

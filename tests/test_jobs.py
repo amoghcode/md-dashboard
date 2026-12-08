@@ -199,3 +199,19 @@ def test_minimisation_reports_steps_not_time(tmp_path):
     import monitor_tab
     assert monitor_tab.row_cells(view)["time"] == "382 EM steps"
     assert monitor_tab.row_cells(view)["progress"].plain.endswith("100.0%")
+
+
+def test_maxh_and_remote_signals_count_as_stopped(tmp_path):
+    for i, line in enumerate(("Received the remote INT/TERM signal, stopping within 200 steps\n",
+                              "Step 200: Run time exceeded 0.990 hours, will terminate the run within 200 steps\n")):
+        folder = tmp_path / f"r{i}"
+        folder.mkdir()
+        (folder / "md.log").write_text(header(nsteps=10000) + started() + block(0) + line + block(200)
+                                       + "Finished mdrun on rank 0\n")
+    views = jobs.JobBoard(watch=[str(tmp_path)], find_processes=False).refresh()
+    assert sorted(v.status for v in views) == ["stopped", "stopped"]
+
+
+def test_mdrun_found_after_global_options():
+    assert jobs.is_mdrun_command(["gmx", "-quiet", "-nobackup", "mdrun", "-deffnm", "md"])
+    assert not jobs.is_mdrun_command(["gmx", "grompp", "-f", "mdrun.mdp"])

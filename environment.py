@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import threading
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, replace
@@ -16,7 +17,16 @@ from typing import Any, Sequence
 
 MINIMUM_PYTHON = (3, 10)
 DEVELOPMENT_PACKAGES = {"pytest"}
-OPTIONAL_PACKAGES = ("MDAnalysis", "biopython")
+OPTIONAL_PACKAGES = ("MDAnalysis", "biopython", "pdbfixer", "parmed", "matplotlib", "pymbar")
+OPTIONAL_PURPOSE = {
+    "pdbfixer": "GROMACS-TUI 'Fetch': rebuilds missing atoms and loops in PDB structures (installs OpenMM).",
+    "parmed": "Tools tab 'Force-field converter': AMBER / CHARMM / GROMACS system conversion.",
+    "matplotlib": "PNG plots: step checks, analysis plots and the Home 'Benchmark this machine' chart.",
+    "pymbar": "Analysis statistical checks: equilibration detection (pymbar.timeseries, Chodera 2016); "
+              "without it a built-in version of the same criterion is used.",
+    "MDAnalysis": "Analysis: group pre-check before a run.",
+    "biopython": "GROMACS-TUI 'Fetch': reading and cleaning PDB structures.",
+}
 VERSION_PATTERN = re.compile(r"GROMACS version:\s*([^\s]+)", re.IGNORECASE)
 GPU_SUPPORT_PATTERN = re.compile(r"GPU support:\s*([^\r\n]+)", re.IGNORECASE)
 NVIDIA_GPU_QUERY = (
@@ -87,7 +97,9 @@ class EnvironmentReport:
 
 # Hosts the dashboard downloads from: Python packages, GROMACS sources, force-field ports.
 INTERNET_HOSTS = (("pypi.org", "Python packages"), ("manual.gromacs.org", "latest GROMACS version"),
-                  ("ftp.gromacs.org", "GROMACS source"), ("mackerell.umaryland.edu", "CHARMM36 force field"))
+                  ("ftp.gromacs.org", "GROMACS source"), ("mackerell.umaryland.edu", "CHARMM36 force field"),
+                  ("files.rcsb.org", "PDB structures (Fetch)"),
+                  ("www.mpinat.mpg.de", "benchmark inputs (benchMEM, benchRIB)"))
 
 
 def _reachable(host: str, timeout: float = 3.0) -> bool:
@@ -135,7 +147,11 @@ def system_tool_checks(
             "running as root" if root else (sudo or "not found"),
             None if (sudo or root) else "System packages cannot be installed from the dashboard without sudo.",
         ))
-    up = [(host, label) for host, label in INTERNET_HOSTS if reachable(host)]
+    # all hosts at once: offline, one-by-one checks held up the whole Home scan for 18 s or more
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(INTERNET_HOSTS) or 1) as pool:
+        results = list(pool.map(lambda item: reachable(item[0]), INTERNET_HOSTS))
+    up = [item for item, ok in zip(INTERNET_HOSTS, results) if ok]
     down = [f"{label} ({host})" for host, label in INTERNET_HOSTS if (host, label) not in up]
     checks.append(EnvironmentCheck(
         "Internet", "ready" if not down else "missing",
@@ -473,35 +489,48 @@ def settings_path() -> Path:
     return base / "md-dashboard" / "settings.json"
 
 
+_SETTINGS_LOCK = threading.RLock()
+
+
 def load_settings() -> dict[str, Any]:
     path = settings_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
-        return {}
+    with _SETTINGS_LOCK:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return {}
     return data if isinstance(data, dict) else {}
+
+
+def _update_settings(changes: dict[str, Any]) -> Path:
+    """Read-modify-write under one lock, written atomically, never over a file that does not parse."""
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _SETTINGS_LOCK:
+        data: dict[str, Any] = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                data = loaded if isinstance(loaded, dict) else {}
+            except json.JSONDecodeError:
+                backup = path.with_suffix(".broken.json")
+                shutil.copy2(path, backup)  # keep the user's file; start a fresh one
+        data.update(changes)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+    return path
 
 
 def save_gromacs_command(command: Sequence[str], version: str | None) -> Path:
     """Persist a verified command after the user explicitly chooses to save it."""
 
-    path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = load_settings()
-    data["gromacs_command"] = list(command)
-    data["gromacs_version"] = version
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
+    return _update_settings({"gromacs_command": list(command), "gromacs_version": version})
 
 
 def save_user_setting(key: str, value: Any) -> Path:
     """Store one dashboard preference (e.g. the last project folder) in the settings file."""
-    path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = load_settings()
-    data[key] = value
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
+    return _update_settings({key: value})
 
 
 def _requirement_specs() -> dict[str, str]:
@@ -561,7 +590,8 @@ def _package_check(name: str, *, optional: bool = False, spec: str | None = None
     except importlib.metadata.PackageNotFoundError:
         if optional:
             return EnvironmentCheck(
-                name, "optional", "Not installed; this package is optional.", install_spec=spec or name
+                name, "not installed", "Not installed; this package is optional."
+                + (f" Used by: {OPTIONAL_PURPOSE[name]}" if name in OPTIONAL_PURPOSE else ""), install_spec=spec or name
             )
         return EnvironmentCheck(
             name,
@@ -572,8 +602,9 @@ def _package_check(name: str, *, optional: bool = False, spec: str | None = None
         )
     return EnvironmentCheck(
         name,
-        "ready" if not optional else "optional",
-        f"Installed{f' ({version})' if version else ''}." + (" Optional package." if optional else ""),
+        "ready",
+        f"Installed{f' ({version})' if version else ''}."
+        + (f" Used by: {OPTIONAL_PURPOSE[name]}" if optional and name in OPTIONAL_PURPOSE else ""),
     )
 
 

@@ -1,14 +1,16 @@
 # MD Dashboard Prototype
 
 A Textual terminal prototype for setting up, running, monitoring and analysing
-GROMACS molecular-dynamics simulations. It has five tabs:
+GROMACS molecular-dynamics simulations. A step-by-step tutorial for the whole tool is in
+`readme.txt`. It has five tabs:
 
 | Tab | Purpose | State |
 | --- | --- | --- |
-| Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, and download + build of any official GROMACS release for CPU or NVIDIA GPU | available |
+| Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, download + build of any official GROMACS release for CPU or NVIDIA GPU, and a benchmark of this machine | available |
 | GROMACS-TUI | Build and run a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production), or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber) with its own protocol; checks after each step | available |
+| Tools | Force-field converter (AMBER / CHARMM / GROMACS, via ParmEd), MDP writer, and job-script writer for SLURM, PBS Pro, Torque, SGE and LSF | available |
 | Monitor | Every mdrun running on this machine plus watched logs and folders, in one live table with the detailed dashboard for the selected run | available |
-| Analysis | Structural and thermodynamic analysis, step by step or automated | RMSD, RMSF, RoG |
+| Analysis | Give a simulation folder; choose analyses (RMSD, RMSF, radius of gyration), trajectories, data and plot formats and an output folder; runs one after another with live progress, then one terminal plot per analysis with a cursor and a plain-language guide | RMSD, RMSF, RoG; thermodynamic planned |
 
 ## Home tab
 
@@ -16,11 +18,50 @@ GROMACS molecular-dynamics simulations. It has five tabs:
   Install button), `apt-get` and `sudo` (used to install CMake and compilers), and an internet
   connection to PyPI, manual.gromacs.org, ftp.gromacs.org and mackerell.umaryland.edu (packages,
   latest GROMACS version, GROMACS source, CHARMM36 port). A missing tool is shown with what to do.
-- **Python packages**: required, development and optional packages with their status. Each missing
+- **Python packages**: required, development and optional packages with their status (READY when
+  installed; an optional package that is missing shows NOT INSTALLED). Optional: MDAnalysis, biopython,
+  pdbfixer, parmed, matplotlib, pymbar (equilibration detection; a built-in version is used without it). Each missing
   package has an **Install** button (pip, into the Python running the dashboard, using the version
   range in `requirements.txt`); **Install all missing** does them together.
 - **GROMACS on this machine**: the detected or saved `gmx`, its version and GPU support. Verify and
   save a different command or executable as the default.
+- **Benchmark this machine**: how fast GROMACS runs here, in ns/day, for each hardware set-up (CPU only;
+  GPU non-bonded with CPU PME; everything on the GPU, with the update step on the GPU when the system
+  allows it) and optional thread counts. Systems: water boxes of ~24k, ~96k and ~384k atoms built
+  locally (OPLS-AA/SPC/E, PME, 2 fs, briefly minimised) and the MPI-NAT benchmarks benchMEM (82k atoms)
+  and benchRIB (2M atoms) downloaded from www.mpinat.mpg.de, widely used to compare hardware. Each run
+  times the second half of the steps (`-resethway`) so start-up and PME tuning are not counted. It
+  refuses to start while another mdrun is running (the numbers would be wrong and that run would slow
+  down) unless confirmed. Results go to the chosen folder: `summary.md`, `results.csv`, `results.png`,
+  `machine.txt` and each run's `bench.log`; the same run can be started from a terminal with
+  `python benchmark.py` (the card shows the exact command; `--help` lists the options).
+  - **CPU threads**: the benchmark tries 1, 2, 4 … up to all logical CPUs (plus the physical-core count)
+    for every set-up, and for CPU-only runs can also split all threads into thread-MPI ranks
+    (2×8, 4×4 …). It reports the fastest set-up and the smallest one within 5 % of it (fewer threads
+    for nearly the same speed leaves cores free), with `threads.csv`, `threads.png` (speed against
+    threads) and `recommended.json`. **Use for GROMACS-TUI runs** saves the recommendation: new
+    GROMACS-TUI projects start with it in card 5 · *CPU threads* (`auto`, `8`, or `2x8` for ranks ×
+    threads), passed to mdrun as `-ntmpi/-ntomp -pin on`.
+  - **Your own system**: give a `.tpr` built from your production `.mdp` (`--tpr name=file.tpr`), e.g.
+    `gmx grompp -f step7_production.mdp -c step6.6_equilibration.gro -t step6.6_equilibration.cpt -p topol.top -n index.ndx -o bench.tpr`.
+    Settings that change speed (cut-offs, constraints, time step, size) are then exactly those of your runs.
+  - **Repeats** (`--repeats 3`): each set-up is run several times and reported as mean ± SD. Repeats are
+    interleaved (every set-up once, then every set-up again, each round starting at a different
+    set-up), so a machine that warms up and slows down
+    affects all set-ups alike. Differences smaller than the SD are noise.
+  - **Heat**: GPU temperature and clock are recorded for every run. If the clock varies by more than 20 %
+    between set-ups the summary warns that heat, not the set-up, explains part of the difference.
+    `--cool-down 65` waits before each run until the GPU is at 65 °C (peak speed); without it, after a
+    warm-up, runs are compared at the temperature long production runs reach.
+  - **Power**: the battery state is recorded for every run. Many laptops cap GPU power while the
+    battery charges or runs down: on one laptop the same system ran at 30 ns/day while charging and
+    70-90 ns/day with a full battery. Benchmark on mains power with a full battery.
+  - **Sustained run** (`--sustained 10`): afterwards the recommended set-up runs 10 minutes, logging speed,
+    GPU temperature, clock and power every 30 s (`sustained.csv`, `sustained.png`). Laptops often settle
+    well below their short-run speed; plan production with the sustained value.
+  - **PME tuning** (`--no-tune-pme`): mdrun balances PME against the non-bonded work at start-up. On a GPU
+    that is slowing down when hot, the balance can settle on a long cut-off that stays slow; compare runs
+    with and without tuning.
 - **Force fields**: lists the force fields of that GROMACS and adds the CHARMM36 port for GROMACS
   (MacKerell lab, https://mackerell.umaryland.edu/charmm_ff.shtml#gromacs), which GROMACS does not ship.
   The default is the lab's default, `charmm36-feb2026_cgenff-5.0` (CHARMM36/36m, standard LJ, as
@@ -44,6 +85,24 @@ GROMACS molecular-dynamics simulations. It has five tabs:
   - Building requires Linux; on Windows run the dashboard inside WSL (Ubuntu).
 
 ## GROMACS-TUI tab
+
+The left side is filled in from top to bottom; each card unlocks when the one before it is done:
+
+1. **Project folder**: *Create folder* (or *Open* an existing one). Windows paths such as `D:\md\x`
+   are accepted under WSL.
+2. **Input files**: choose the starting point, then add files with **Import** (copy a file or folder
+   into the project) or **Fetch PDB** (download by PDB ID from RCSB; optionally protein only, with
+   alternate locations, selenomethionine and chain breaks handled, and missing atoms/loops rebuilt by
+   PDBFixer). Then **Create project**.
+3. **Force field** and water model.
+4. **Box, solvent and ions**: box shape and edge, and one or more salts (NaCl, KCl, MgCl2, CaCl2) with
+   their concentrations; the first salt also neutralises the net charge.
+5. **Simulation parameters**: temperature, pressure, stage lengths, time step, CPU/GPU.
+6. **Save** writes the settings and the MDP files.
+
+The **Status** card on the right then shows *Ready to run*; run the steps one at a time (**Run step**)
+or from start to finish (**Run all to the end**). **Close** leaves a project, **Start over** resets it
+(the old state is archived) so it can be set up again with another structure.
 
 A project is one folder. Steps use the file names of the standard GROMACS protein-in-water
 workflow and run in order:
@@ -69,12 +128,16 @@ workflow and run in order:
   family (CHARMM: 1.2 nm, force-switch, no dispersion correction; AMBER/OPLS: 1.0 nm with `DispCorr
   EnerPres`), V-rescale thermostat, C-rescale barostat, h-bond constraints, position restraints during
   NVT/NPT, and a recorded velocity seed. They can be edited in the tab before a step runs.
-- **Ion names** for `genion` are read from the force field (`NA`/`CL`, `SOD`/`CLA`, `K`/`POT` …). The
-  `grompp` that prepares `genion` uses cut-off electrostatics because the system is not neutral yet.
+- **Ion names** for `genion` are read from the force field (`NA`/`CL`, `SOD`/`CLA`, `K`/`POT`, `MG`,
+  `CAL` …). With several salts, `genion` runs once per salt (extra salts first, then the main salt with
+  `-neutral`). The `grompp` that prepares `genion` uses cut-off electrostatics because the system is not
+  neutral yet. The water molecule replaced is the one `solvate` wrote (`SOL`, or `TIP3` for CHARMM36).
+- **Chain breaks**: residues missing inside a chain are reported after Fetch, and a Topology step whose
+  pdb2gmx output reports long bonds fails its check, because pdb2gmx joins the gap with one bond.
 - **Running**: each step is written to `.md-dashboard/run_<step>.sh` and started detached, so the exact
   commands are kept with the data and long runs continue if the dashboard is closed (reopen the project
   to follow them). **Stop** sends SIGTERM so mdrun writes a checkpoint; **Continue from checkpoint**
-  resumes. **Run all remaining** chains steps and stops at a failure or a failed check. Re-running a step
+  resumes. **Run all to the end** chains steps and stops at a failure or a failed check. Re-running a step
   marks later steps as needing a re-run. grompp warnings are not allowed unless you raise *Max warns*.
 - **Failures** are explained under Checks: grompp warnings with their text (and the advice to fix them
   rather than raise *Max warns*), or GROMACS's fatal error message.
@@ -90,7 +153,7 @@ Give the input folder and the project (output) folder. The input is recognised a
   `gromacs/` subfolder with `step*_input.gro`, `topol.top`, `index.ndx`, `toppar/` and the numbered
   `step*_minimization/equilibration/production.mdp` files (e.g. 4.0 → 4.1 → 5, or 6.0 → 6.1 … 6.6 → 7).
   The starting structure is read from the CHARMM-GUI `README` (`set init`).
-- **md-dashboard layout** (the earlier "Run prepared simulation" button): `box_mixed.gro`,
+- **md-dashboard layout** (older prepared-system folders of this tool): `box_mixed.gro`,
   `system.top`, `em.mdp` → `npt_eq.mdp` → `npt_prod.mdp`.
 
 The structure, topology and included files, index and MDPs are copied into the project (the input folder
@@ -106,6 +169,41 @@ The force field is taken from the topology: an `#include`d `<name>.ff`, or for C
 `toppar/forcefield.itp` from its `[ defaults ]` 1-4 scaling (CHARMM 1.0/1.0, Amber 0.5/0.8333,
 OPLS 0.5/0.5). CHARMM-GUI minimises for a fixed number of steps and goes on to restrained equilibration
 whether or not Fmax reached `emtol`; for ready-made systems this is therefore a warning, not a failure.
+
+## Tools tab
+
+- **Force-field converter** (needs ParmEd, installable on the Home tab): AMBER `prmtop` + `inpcrd/rst7`
+  → GROMACS `.top/.gro`; CHARMM `psf` + `crd/pdb` + parameter files (or a `toppar` folder) → GROMACS;
+  GROMACS → AMBER; GROMACS → CHARMM (`psf/crd` + generated `prm/rtf`). Always compare atom count and
+  total charge and run a short minimisation on the result.
+- **MDP writer**: minimisation, NVT, NPT, production or the ions `.tpr`, with the nonbonded settings of
+  the chosen force-field family; edit the text before saving.
+- **Job-script writer**: SLURM, PBS Pro, Torque, SGE, LSF or plain bash. Sets nodes, MPI ranks,
+  OpenMP threads, GPUs, memory and walltime; runs `mdrun -cpi` with `-maxh` just under the walltime so a
+  resubmitted job continues from the checkpoint; optionally builds the `.tpr` with grompp first.
+
+## Analysis tab
+
+Laid out like GROMACS-TUI: numbered input cards on the left, checklist, progress and plots on the right.
+
+- **1 Simulation folder**: give the folder and press *Find files*; `.tpr`, `.xtc/.trr` (with time span and
+  frame count from the frame headers), `.ndx` and `.edr` are found up to three levels down. Starts from the
+  project open in GROMACS-TUI.
+- **2 Analyses** (one or more): RMSD (`gmx rms`), RMSF (`gmx rmsf`), radius of gyration (`gmx gyrate`), each
+  with its group chosen from a drop-down of the run's groups (`gmx make_ndx` on the `.tpr`, or the chosen
+  index file); shared time window and whole-molecule option.
+- **3 Files**: one or more trajectories (the longest with a matching `.tpr` is preselected); each is paired
+  with the `.tpr` of the same name (`.partNNNN` stripped), or one chosen `.tpr`; optional index.
+- **4 Data output**: `.csv`, `.tsv`, `.xvg`. **5 Plot output**: `.png` (300 dpi), `.svg`, `.pdf`, `.html`.
+- **6 Output folder** (default `<folder>/analysis`): each run writes `<rmsd|rmsf|rog>_<trajectory>/`; reruns
+  ask before replacing.
+- Every analysis × trajectory pair runs one after another. **Progress**: phase, overall and per-run bars,
+  frames done of the total, simulated time, frames/s and time left (projected between gmx's sparse progress
+  prints), and a scrolling log. **Stop** ends the run's process group and cancels the rest.
+- **Plots**: one tab per analysis type with every result of that type in the output folder overlaid (up to
+  6, colour key), a braille line plot with running means, a cursor (←/→, PgUp/PgDn, Home/End, click; `S`
+  toggles the mean) with each result's value, and a plain-language guide with each run's numbers, a
+  side-by-side comparison, gmx's warnings and the statistical checks.
 
 ## Monitor tab
 
@@ -123,9 +221,10 @@ whether or not Fmax reached `emtol`; for ready-made systems this is therefore a 
   the wall time from that start to the latest write. It is available as soon as a run is found and is
   not confused by earlier segments of a continued run.
 - **Status**: *running* (an mdrun on this machine writes the log), *complete*, *stopped* (stopped by a
-  signal — the log's `Received the TERM signal` — or its process ended this session), *error* (fatal
-  error in the log), and *not running here* for unfinished logs with no local process: they may be
-  running on another machine or have stopped; *Last write* tells which.
+  signal — the log's `Received the TERM signal`, also remote and second signals — or by `-maxh`, or its
+  process ended this session), *error* (fatal error in the log), *waiting* (log written, no step yet),
+  and *not running here* for unfinished logs with no local process: they may be running on another
+  machine or have stopped; *Last write* tells which.
 - **The selected run** is shown with the repository's dashboard panels plus its folder, PID, running time
   and command line. **Stop run** sends SIGTERM so mdrun writes a checkpoint; for a GROMACS-TUI step it
   goes through the project, so the step is recorded as stopped and can be continued. **Open in
@@ -146,7 +245,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe dashboard.py
 ```
 
-The first launch opens the Overview tab. Use the tab bar to move between
+The first launch opens the Home tab. Use the tab bar to move between
 screens. Press `Ctrl+Q` to quit.
 
 ### Ubuntu or WSL2
@@ -191,8 +290,8 @@ Monitor a completed reference run:
 
 ```bash
 python dashboard.py \
-  --log ~/student_package/exercise_system/reference_output/npt_prod.log \
-  --mdp ~/student_package/exercise_system/input/npt_prod.mdp \
+  --log ~/md/run1/md.log \
+  --mdp ~/md/run1/mdp/md.mdp \
   --once
 ```
 
@@ -200,8 +299,8 @@ Monitor a live run by omitting `--once`:
 
 ```bash
 python dashboard.py \
-  --log ~/student_package/exercise_system/input/npt_prod.log \
-  --mdp ~/student_package/exercise_system/input/npt_prod.mdp
+  --log ~/md/run1/md.log \
+  --mdp ~/md/run1/mdp/md.mdp
 ```
 
 Press `Ctrl+C` to exit. Use `--refresh 5` to change the two-second polling
@@ -238,13 +337,15 @@ On Windows, use the project interpreter directly:
 
 For a manual TUI smoke check, launch `python dashboard.py` and:
 
-1. Confirm the Overview shows the status summary and scrollable environment checks.
-2. Open Setup and review the platform-specific guidance. Python and GROMACS
-   install actions require confirmation.
-3. If GROMACS is installed, enter `gmx` (or its executable path), verify it, and
+1. Confirm the Home tab shows the package checks, the detected GROMACS and the
+   build, force-field and benchmark cards. Install actions ask for confirmation.
+2. If GROMACS is installed, enter `gmx` (or its executable path), verify it, and
    optionally save the verified command.
-4. Open Analysis and select Structural to reveal RMSD, RMSF, and RoG buttons.
-   Confirm that selecting these buttons or Thermodynamic has no effect.
+3. In GROMACS-TUI, create a folder, fetch 1L2Y, Create project, choose
+   amber99sb-ildn/tip3p, short stages, Save, then Run all to the end.
+4. Open Analysis: the project folder is filled in and its files found. Tick RMSD,
+   RMSF and RoG and two trajectories, Run: six runs follow one another with live
+   progress, then each analysis tab shows both trajectories in one plot.
 5. Start an mdrun (from GROMACS-TUI or a terminal) and open Monitor: it appears within two seconds.
    Watch a folder of finished runs to see them listed as complete.
 6. Press `Ctrl+Q` to exit.
@@ -257,7 +358,7 @@ fatal-error logs, plus unit conversion, speed, ETA, and restarted simulations.
 ```text
 dashboard.py   Rich log dashboard and command-line interface
 environment.py Python dependency and GROMACS inspection/configuration
-tui.py         Textual app shell and tabs (Home, GROMACS-TUI, Monitor, Analysis)
+tui.py         Textual app shell and tabs (Home, GROMACS-TUI, Tools, Monitor, Analysis)
 jobs.py        Monitor: mdrun process discovery, incremental log following, run status
 monitor_tab.py Monitor tab UI
 home_tab.py    Home tab: overview, packages, GROMACS detection and build UI
@@ -265,6 +366,15 @@ gromacs_build.py  Release lookup, prerequisite checks, and the GROMACS builder
 ui_common.py   Shared dialog and table helpers
 prep_pipeline.py  GROMACS-TUI steps: settings, MDP generation, scripts, detached runs, checks
 gromacs_tui_tab.py  GROMACS-TUI tab UI
+tools_tab.py   Tools tab UI (converter, MDP writer, job-script writer)
+workflow_ui.py Analysis tab: file detection, run queue, live progress, terminal plots and guide
+workflow_worker.py  Analysis worker process (runs the analysis backend, writes CSV/PNG/HTML)
+workflow_validation.py  Fast input checks before an analysis
+analysis_backend/  RMSD, RMSF and radius-of-gyration wrappers around gmx, with statistics
+ff_convert.py  AMBER / CHARMM / GROMACS conversion with ParmEd
+job_scripts.py Cluster job scripts (SLURM, PBS Pro, Torque, SGE, LSF)
+benchmark.py   GROMACS benchmark of this machine (also a command-line script)
+benchmark_card.py  Home tab benchmark card
 forcefields.py  CHARMM36 port download and installation into a GROMACS
 monitor.py     Repeated observations and live metric coordination
 parser.py      MDP, progress, energy, warning, and status parsing

@@ -24,6 +24,7 @@ from textual.widgets import (
 )
 
 import forcefields as ffs
+from benchmark_card import BenchmarkCard
 import gromacs_build as gb
 from environment import (
     EnvironmentCheck,
@@ -39,7 +40,7 @@ from environment import (
 from ui_common import ConfirmDialog, status_text
 
 TAB_GUIDE = (
-    ("Home", "Set up this machine: Python packages, download and build GROMACS (CPU or GPU).", "ready"),
+    ("Home", "Set up this machine: Python packages, download and build GROMACS (CPU or GPU), benchmark it.", "ready"),
     ("GROMACS-TUI", "Build a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production) "
                     "or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber), with checks after each step.",
      "ready"),
@@ -212,16 +213,6 @@ class HomePane(Horizontal):
                     yield Button("Verify command", id="verify-gromacs", variant="primary")
                     yield Button("Save as default", id="save-gromacs", disabled=True)
                 yield Static("", id="gromacs-status", classes="status-line")
-            with Vertical(classes="home-card", id="ff-card") as card:
-                card.border_title = "Force fields"
-                yield Static("Waiting for GROMACS…", id="ff-view")
-                yield Static("Add the CHARMM36 port for GROMACS (MacKerell lab) to the GROMACS above",
-                             classes="field-label")
-                yield Select([(f"{port.name} — {port.description}", port.name) for port in ffs.CHARMM36_PORTS],
-                             value=ffs.CHARMM36_PORTS[0].name, allow_blank=False, id="ff-port")
-                with Horizontal(classes="home-actions"):
-                    yield Button("Add to this GROMACS", id="ff-install", variant="success", disabled=True)
-                yield Static("", id="ff-status", classes="status-line")
             with Vertical(classes="home-card", id="build-card") as card:
                 card.border_title = "Get and build GROMACS"
                 yield Static("Looking up the latest GROMACS release…", id="build-intro")
@@ -245,6 +236,17 @@ class HomePane(Horizontal):
                 yield Static("", id="build-phase")
                 yield ProgressBar(total=100, id="build-progress", show_eta=False)
                 yield RichLog(id="build-log", max_lines=5000, wrap=False, markup=False)
+            with Vertical(classes="home-card", id="ff-card") as card:
+                card.border_title = "Force fields"
+                yield Static("Waiting for GROMACS…", id="ff-view")
+                yield Static("Add the CHARMM36 port for GROMACS (MacKerell lab) to the GROMACS above",
+                             classes="field-label")
+                yield Select([(f"{port.name} — {port.description}", port.name) for port in ffs.CHARMM36_PORTS],
+                             value=ffs.CHARMM36_PORTS[0].name, allow_blank=False, id="ff-port")
+                with Horizontal(classes="home-actions"):
+                    yield Button("Add to this GROMACS", id="ff-install", variant="success", disabled=True)
+                yield Static("", id="ff-status", classes="status-line")
+            yield BenchmarkCard()
 
     def on_mount(self) -> None:
         self.scan()
@@ -475,7 +477,7 @@ class HomePane(Horizontal):
         try:
             folder = ffs.install_forcefield(port, top, log=lines.append)
             ok, message = True, f"Installed {folder.name}. It is now in the GROMACS-TUI force-field list."
-        except (OSError, ValueError) as error:
+        except Exception as error:  # noqa: BLE001 - network/archive errors of any kind are shown, not fatal
             ok, message = False, str(error)
         self.app.call_from_thread(self._ff_installed, ok, message, lines)
 

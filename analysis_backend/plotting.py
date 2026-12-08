@@ -52,6 +52,38 @@ def generate_plotly_html(results: List[AnalysisResult], selected_name: Optional[
     print(f"[PLOT] Plotly graph successfully saved to: {output_html}")
     return output_html
 
+def save_static_plot(result: AnalysisResult, output_png: str = "plot.png") -> str:
+    """A static plot of the result (.png at 300 dpi, or .svg/.pdf by the file's extension); skipped without
+    matplotlib."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("[PLOT] Warning: matplotlib is not installed. Skipping the PNG.")
+        return ""
+    df = result.data
+    if df.shape[1] < 2:
+        return ""
+    x, y = df.columns[0], df.columns[1]
+    fig, ax = plt.subplots(figsize=(7, 3.6), dpi=300)
+    ax.plot(df[x], df[y], lw=0.8, color="#2a6fdb")
+    if result.analysis_name != "RMSF" and len(df) >= 20:
+        window = max(3, len(df) // 25)
+        ax.plot(df[x], df[y].rolling(window, center=True, min_periods=1).mean(), lw=1.6, color="#d9480f",
+                label=f"running mean ({window} frames)")
+        ax.legend(frameon=False, fontsize=8)
+    ax.set_xlabel(x)
+    ax.set_ylabel(f"{result.analysis_name} (nm)")
+    ax.set_title(result.analysis_name)
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(output_png)
+    plt.close(fig)
+    print(f"[PLOT] Plot saved to: {output_png}")
+    return output_png
+
+
 def get_xmgrace_command(xvg_path: str) -> str:
     """Returns shell command to open XVG in Xmgrace if available."""
     return f"xmgrace {xvg_path}"
