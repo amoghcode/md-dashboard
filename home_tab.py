@@ -213,17 +213,6 @@ class HomePane(Horizontal):
                     yield Button("Verify command", id="verify-gromacs", variant="primary")
                     yield Button("Save as default", id="save-gromacs", disabled=True)
                 yield Static("", id="gromacs-status", classes="status-line")
-            yield BenchmarkCard()
-            with Vertical(classes="home-card", id="ff-card") as card:
-                card.border_title = "Force fields"
-                yield Static("Waiting for GROMACS…", id="ff-view")
-                yield Static("Add the CHARMM36 port for GROMACS (MacKerell lab) to the GROMACS above",
-                             classes="field-label")
-                yield Select([(f"{port.name} — {port.description}", port.name) for port in ffs.CHARMM36_PORTS],
-                             value=ffs.CHARMM36_PORTS[0].name, allow_blank=False, id="ff-port")
-                with Horizontal(classes="home-actions"):
-                    yield Button("Add to this GROMACS", id="ff-install", variant="success", disabled=True)
-                yield Static("", id="ff-status", classes="status-line")
             with Vertical(classes="home-card", id="build-card") as card:
                 card.border_title = "Get and build GROMACS"
                 yield Static("Looking up the latest GROMACS release…", id="build-intro")
@@ -247,6 +236,17 @@ class HomePane(Horizontal):
                 yield Static("", id="build-phase")
                 yield ProgressBar(total=100, id="build-progress", show_eta=False)
                 yield RichLog(id="build-log", max_lines=5000, wrap=False, markup=False)
+            with Vertical(classes="home-card", id="ff-card") as card:
+                card.border_title = "Force fields"
+                yield Static("Waiting for GROMACS…", id="ff-view")
+                yield Static("Add the CHARMM36 port for GROMACS (MacKerell lab) to the GROMACS above",
+                             classes="field-label")
+                yield Select([(f"{port.name} — {port.description}", port.name) for port in ffs.CHARMM36_PORTS],
+                             value=ffs.CHARMM36_PORTS[0].name, allow_blank=False, id="ff-port")
+                with Horizontal(classes="home-actions"):
+                    yield Button("Add to this GROMACS", id="ff-install", variant="success", disabled=True)
+                yield Static("", id="ff-status", classes="status-line")
+            yield BenchmarkCard()
 
     def on_mount(self) -> None:
         self.scan()
