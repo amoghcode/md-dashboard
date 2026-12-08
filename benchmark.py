@@ -475,15 +475,16 @@ def sustained(result: Result, tpr: Path, out: Path, gmx: list[str], env: dict[st
     (folder / "command.txt").write_text(" ".join(command) + "\n")
     # dt from the short runs: ns/day and ms/step give it without reading the .tpr
     dt_fs = result.ns_per_day * 1e6 * result.ms_per_step / 86400e3 if result.ms_per_step else 2.0
-    proc = subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                            text=True, errors="replace", bufsize=1)
+    proc = subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     import threading
     latest = {"step": 0}
 
     def read() -> None:
         buffer = ""
         while True:
-            chunk = proc.stderr.read(256)
+            # os.read returns whatever has arrived; a fixed-size read would wait for that many characters
+            # and deliver mdrun's short progress lines in late batches
+            chunk = os.read(proc.stderr.fileno(), 4096).decode(errors="replace")
             if not chunk:
                 break
             buffer = (buffer + chunk)[-4096:]
@@ -495,27 +496,41 @@ def sustained(result: Result, tpr: Path, out: Path, gmx: list[str], env: dict[st
     start = time.time()
     points: list[dict] = []
     last_t, last_step = start, 0
+    # mdrun's progress lines can arrive late (seconds to minutes). Speed is measured between two moments
+    # when the step count moved, so a late report is averaged over the whole gap rather than read as a
+    # stall followed by a burst.
+    tick = start
     while proc.poll() is None:
         time.sleep(1)
         now = time.time()
-        if now - last_t < interval:
+        if now - tick < interval:
             continue
+        tick = now
         step = latest["step"]
-        speed = (step - last_step) * dt_fs * 1e-6 / ((now - last_t) / 86400) if step > last_step else None
+        speed = None
+        if step > last_step:
+            if last_step:  # the first report includes start-up: not a speed
+                speed = (step - last_step) * dt_fs * 1e-6 / ((now - last_t) / 86400)
+            last_t, last_step = now, step
         point = {"minute": round((now - start) / 60, 2), "ns_per_day": round(speed, 2) if speed else None,
                  **gpu_sample()}
         points.append(point)
-        say(f"    {point['minute']:5.1f} min: " + (f"{speed:.1f} ns/day" if speed else "starting")
+        label = f"{speed:.1f} ns/day" if speed else ("starting" if not last_step or len(points) == 1
+                                                      else "no progress report yet")
+        say(f"    {point['minute']:5.1f} min: " + label
             + (f" · GPU {point['gpu_temp_c']:.0f} °C, {point['gpu_sm_clock_mhz']:.0f} MHz, "
                f"{point['gpu_power_w']:.0f} W" if "gpu_temp_c" in point else ""))
-        last_t, last_step = now, step
     reader.join(timeout=5)
     for name in ("sustained.trr", "sustained.edr", "sustained.xtc", "sustained.cpt", "sustained_prev.cpt",
                  "sustained.gro"):
         (folder / name).unlink(missing_ok=True)
-    measured = [p for p in points[1:] if p["ns_per_day"]]  # the first interval includes start-up and tuning
+    measured = [p for p in points if p["ns_per_day"]]
     summary: dict = {"system": result.system, "mode": result.mode, "cpu": cpu_label(result), "minutes": minutes,
                      "short_run_ns_per_day": result.ns_per_day, "short_run_sd": result.sd}
+    log = folder / "sustained.log"
+    whole = parse_log(log.read_text(errors="replace")).get("ns_per_day") if log.is_file() else None
+    if whole:
+        summary["whole_run_ns_per_day"] = round(whole, 2)  # mdrun's own average over the full run
     if len(measured) >= 2:
         k = max(1, len(measured) // 4)
         early = sum(p["ns_per_day"] for p in measured[:k]) / k
@@ -741,7 +756,10 @@ def write_reports(out: Path, results: list[Result], machine: dict, gmx: dict, st
             summary += ["", "## Sustained run", "",
                         f"{info['system']}, {SHORT[info['mode']][0]}, CPU {info['cpu']}, {info['minutes']:g} min: "
                         f"{info['early_ns_per_day']} ns/day at the start, {info['late_ns_per_day']} at the end "
-                        f"({info['change_percent']:+} %); short runs gave {info['short_run_ns_per_day']} ns/day."
+                        f"({info['change_percent']:+} %)"
+                        + (f", {info['whole_run_ns_per_day']} ns/day over the whole run (mdrun's own figure)"
+                           if info.get("whole_run_ns_per_day") else "")
+                        + f"; short runs gave {info['short_run_ns_per_day']} ns/day."
                         + (f" GPU up to {info['gpu_temp_max_c']:.0f} °C, clock {info['gpu_clock_early_mhz']:.0f} → "
                            f"{info['gpu_clock_late_mhz']:.0f} MHz." if "gpu_temp_max_c" in info else ""),
                         "A drop of more than a few percent means the machine slows down under long runs "
@@ -1033,7 +1051,10 @@ def main(argv: list[str] | None = None) -> int:
                 info_s = sustained(pick, tprs[pick.system], out, gmx, env, args.sustained)
                 if "late_ns_per_day" in info_s:
                     say(f"    start {info_s['early_ns_per_day']} → end {info_s['late_ns_per_day']} ns/day "
-                        f"({info_s['change_percent']:+} %); short runs {pick.ns_per_day}")
+                        f"({info_s['change_percent']:+} %)"
+                        + (f"; whole run {info_s['whole_run_ns_per_day']} ns/day (mdrun)"
+                           if info_s.get("whole_run_ns_per_day") else "")
+                        + f"; short runs {pick.ns_per_day:.1f}")
     elif args.sustained > 0 and not rec_file.is_file():
         say("Sustained run skipped: it needs a thread scan (--threads scan or a list) to choose the set-up.")
 

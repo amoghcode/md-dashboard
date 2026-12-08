@@ -140,3 +140,21 @@ def test_repeats_own_tpr_and_sustained(tmp_path, monkeypatch):
     assert (out / "sustained.json").exists() and (out / "sustained.csv").exists()
     assert "± SD" in (out / "summary.md").read_text()
     bm.SYSTEMS.pop("mine", None)
+
+
+def test_sustained_handles_delayed_progress_reports(tmp_path, monkeypatch):
+    """mdrun's progress lines can arrive late; the speed must be averaged over the gap, not spike."""
+    fake = tmp_path / "gmx"
+    fake.write_text("""#!/usr/bin/env python3
+import sys, time
+for step, pause in ((1000, 1.2), (2000, 1.2), (3000, 3.6), (6000, 1.2), (7000, 1.2)):
+    sys.stderr.write(f"\\\\rstep {step}, will finish soon"); sys.stderr.flush(); time.sleep(pause)
+open("sustained.log", "w").write("Performance:       57.000        0.42\\\\n")
+""")
+    fake.chmod(0o755)
+    monkeypatch.setattr(bm, "gpu_sample", lambda: {})
+    result = bm.Result("sys", "t", "gpu-all", "GPU", "4", ns_per_day=60.0, ms_per_step=2.88, status="ok")
+    info = bm.sustained(result, tmp_path / "x.tpr", tmp_path, [str(fake)], dict(bm.os.environ), 0.2, interval=1.2)
+    speeds = [float(r["ns_per_day"]) for r in csv.DictReader(open(tmp_path / "sustained.csv")) if r["ns_per_day"]]
+    assert speeds and max(speeds) < 3 * min(speeds)        # no burst after the late report
+    assert info["whole_run_ns_per_day"] == 57.0
