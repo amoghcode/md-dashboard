@@ -36,6 +36,7 @@ BUILD_NOTE = ("Edge = minimum protein–box distance · Max warns = grompp warni
               "Run on auto lets mdrun pick CPU/GPU")
 READY_NOTE = ("The system's own MDP files set the protocol; edit them in the MDP panel. Max warns = grompp "
               "warnings allowed (keep 0) · Run on auto lets mdrun pick CPU/GPU")
+SALT_OPTIONS = [(name, name) for name in pp.SALTS]
 PROGRESS_LINE = re.compile(r"^\s*(imb F\s+\d+%\s+)?(pme/F[^s]*)?step \d+")
 
 
@@ -88,6 +89,14 @@ class GromacsPrepPane(Horizontal):
     #prep-fetch-status { height: auto; }
     #prep-structure-fields, #prep-ff-fields, #prep-protocol-fields { height: auto; }
     #prep-detect { height: auto; margin-top: 1; }
+    #prep-salts { height: auto; }
+    .salt-row { height: auto; }
+    #prep-salts Select { width: 1fr; }
+    #prep-salts Input { width: 12; }
+    .salt-row .unit { width: 3; padding: 1 0 0 1; color: $text-muted; }
+    .salt-row Button { min-width: 5; width: 5; margin-left: 1; }
+    .step-card:disabled { opacity: 60%; }
+    #prep-ready { height: auto; }
     #prep-steps { height: auto; max-height: 16; }
     #prep-step-info, #prep-checks, #prep-progress-text { height: auto; margin-top: 1; }
     #prep-mdp-card { display: none; }
@@ -142,19 +151,19 @@ class GromacsPrepPane(Horizontal):
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="prep-left"):
-            with Vertical(classes="prep-card") as card:
-                card.border_title = "Project"
-                yield Static("Project folder (all inputs, scripts, logs and outputs are kept here)",
+            with Vertical(classes="prep-card", id="prep-card-folder") as card:
+                card.border_title = "1 · Project folder"
+                yield Static("Where everything for this simulation is kept: inputs, scripts, logs and outputs",
                              classes="field-label")
-                yield Input(placeholder="/path/to/my_protein_md", id="prep-folder")
+                yield Input(placeholder="/path/to/my_protein_md  or  D:\\md\\my_protein", id="prep-folder")
                 with Horizontal(classes="prep-actions"):
-                    yield Button("Create project", id="prep-create", variant="success")
+                    yield Button("Create folder", id="prep-create", variant="success")
                     yield Button("Open", id="prep-open", variant="primary")
                     yield Button("Close", id="prep-close", disabled=True)
                     yield Button("Start over", id="prep-reset", variant="warning", disabled=True)
                 yield Static("", id="prep-project-status", classes="status-line")
-            with Vertical(classes="prep-card") as card:
-                card.border_title = "Starting point"
+            with Vertical(classes="prep-card", id="prep-card-files") as card:
+                card.border_title = "2 · Input files"
                 with RadioSet(id="prep-mode"):
                     yield RadioButton("Protein structure (PDB → pdb2gmx)", id="prep-mode-pdb", value=True)
                     yield RadioButton("Prepared system (structure + topology)", id="prep-mode-prepared")
@@ -205,6 +214,11 @@ class GromacsPrepPane(Horizontal):
                     yield Static("Start at", classes="field-label")
                     yield Select([(label, key) for key, label in START_LABELS.items()], id="prep-start",
                                  value="box", allow_blank=False)
+                with Horizontal(classes="prep-actions"):
+                    yield Button("Create project", id="prep-setup", variant="success", disabled=True)
+                yield Static("", id="prep-setup-status", classes="status-line")
+            with Vertical(classes="prep-card step-card", id="prep-card-ff") as card:
+                card.border_title = "3 · Force field"
                 with Vertical(id="prep-ff-fields"):
                     yield Static("Force field", classes="field-label")
                     yield Select([], id="prep-ff", prompt="Looking for force fields…")
@@ -212,19 +226,32 @@ class GromacsPrepPane(Horizontal):
                     yield Select([], id="prep-water", prompt="Choose a force field first")
                     yield Checkbox("Ignore hydrogens in the PDB and rebuild them (-ignh)", value=True,
                                    id="prep-ignh")
-            with Vertical(classes="prep-card") as card:
-                card.border_title = "Simulation settings"
+            with Vertical(classes="prep-card step-card", id="prep-card-solvent") as card:
+                card.border_title = "4 · Box, solvent and ions"
+                with Grid(classes="prep-grid"):
+                    yield Static("Box")
+                    yield Select([(b, b) for b in ("dodecahedron", "cubic", "octahedron", "triclinic")],
+                                 value="dodecahedron", allow_blank=False, id="prep-boxtype")
+                    yield Static("Edge (nm)")
+                    yield Input("1.0", id="prep-boxd")
+                    yield Static("Water name")
+                    yield Input("SOL", id="prep-solgroup",
+                                tooltip="Molecule name of the water in topol.top, which genion replaces with "
+                                        "ions: SOL for most force fields, TIP3 for CHARMM36. Not the water "
+                                        "model. If it is wrong, the name solvate wrote is used.")
+                yield Static("Salts (the first one also neutralises the net charge)", classes="field-label")
+                with Vertical(id="prep-salts"):
+                    with Horizontal(classes="salt-row"):
+                        yield Select(SALT_OPTIONS, value="NaCl", allow_blank=False, id="prep-salt")
+                        yield Input("0.15", id="prep-conc")
+                        yield Static("M", classes="unit")
+                with Horizontal(classes="prep-actions"):
+                    yield Button("+ Add salt", id="prep-add-salt")
+                yield Checkbox("Neutralise the net charge with counter-ions", value=True, id="prep-neutral")
+            with Vertical(classes="prep-card step-card", id="prep-card-params") as card:
+                card.border_title = "5 · Simulation parameters"
                 with Vertical(id="prep-protocol-fields"):
                     with Grid(classes="prep-grid"):
-                        yield Static("Box")
-                        yield Select([(b, b) for b in ("dodecahedron", "cubic", "octahedron", "triclinic")],
-                                     value="dodecahedron", allow_blank=False, id="prep-boxtype")
-                        yield Static("Edge (nm)")
-                        yield Input("1.0", id="prep-boxd")
-                        yield Static("Salt")
-                        yield Select([("NaCl", "NaCl"), ("KCl", "KCl")], value="NaCl", allow_blank=False, id="prep-salt")
-                        yield Static("Salt (M)")
-                        yield Input("0.15", id="prep-conc")
                         yield Static("Temp (K)")
                         yield Input("300", id="prep-temp")
                         yield Static("Pressure (bar)")
@@ -237,12 +264,6 @@ class GromacsPrepPane(Horizontal):
                         yield Input("10", id="prep-md")
                         yield Static("dt (fs)")
                         yield Input("2", id="prep-dt")
-                        yield Static("Water name (genion)")
-                        yield Input("SOL", id="prep-solgroup",
-                                    tooltip="Molecule name of the water in topol.top, which genion replaces with "
-                                            "ions: SOL for most force fields, TIP3 for CHARMM36. Not the water "
-                                            "model. If it is wrong, the name solvate wrote is used.")
-                    yield Checkbox("Neutralise the net charge with counter-ions", value=True, id="prep-neutral")
                 with Grid(classes="prep-grid", id="prep-run-grid"):
                     yield Static("Run on")
                     yield Select([("auto", "auto"), ("GPU", "gpu"), ("CPU", "cpu")],
@@ -250,16 +271,24 @@ class GromacsPrepPane(Horizontal):
                     yield Static("Max warns")
                     yield Input("0", id="prep-maxwarn")
                 yield Static(BUILD_NOTE, classes="status-line", id="prep-settings-note")
+            with Vertical(classes="prep-card step-card", id="prep-card-save") as card:
+                card.border_title = "6 · Save"
+                yield Static("Saves the settings above and writes the MDP files; the steps on the right can "
+                             "then run.", classes="status-line")
                 with Horizontal(classes="prep-actions"):
-                    yield Button("Save settings and rewrite MDP files", id="prep-save", disabled=True)
+                    yield Button("Save settings and write MDP files", id="prep-save", variant="success",
+                                 disabled=True)
                 yield Static("", id="prep-settings-status", classes="status-line")
         with VerticalScroll(id="prep-right"):
+            with Vertical(classes="prep-card", id="prep-ready-card") as card:
+                card.border_title = "Status"
+                yield Static("", id="prep-ready")
             with Vertical(classes="prep-card") as card:
                 card.border_title = "Steps"
                 yield OptionList(id="prep-steps")
                 with Horizontal(classes="prep-actions"):
                     yield Button("Run step", id="prep-run", variant="success", disabled=True)
-                    yield Button("Run all remaining", id="prep-run-all", variant="primary", disabled=True)
+                    yield Button("Run all to the end", id="prep-run-all", variant="primary", disabled=True)
                     yield Button("Stop", id="prep-stop", variant="error", disabled=True)
                     yield Button("Continue from checkpoint", id="prep-continue", disabled=True)
                 yield Static("Create or open a project to begin.", id="prep-step-info")
@@ -278,6 +307,7 @@ class GromacsPrepPane(Horizontal):
 
     def on_mount(self) -> None:
         self._render_steps(force=True)  # every session starts blank: create or open a project folder
+        self._set_stage()
         self.load_forcefields()
         self._check_pdbfixer()
         self.set_interval(1.0, self._poll)
@@ -335,7 +365,7 @@ class GromacsPrepPane(Horizontal):
         if len(structures) == 1:
             self.query_one("#prep-structure", Input).value = str(structures[0])
             self.query_one("#prep-found-fields").display = False
-            text.append(f"\nStructure set to {structures[0].name}. Check it, then press Set up project.", style="dim")
+            text.append(f"\nStructure set to {structures[0].name}. Check it, then press Create project (card 2).", style="dim")
         elif structures:
             self.query_one("#prep-found", Select).set_options(
                 [(str(p.relative_to(self.workdir)), str(p)) for p in structures])
@@ -482,13 +512,67 @@ class GromacsPrepPane(Horizontal):
         self.query_one("#prep-import-fields").display = self.panel == "import"
         self.query_one("#prep-fetch-fields").display = self.panel == "fetch"
         self.query_one("#prep-ready-fields").display = ready
-        for widget_id in ("#prep-structure-fields", "#prep-ff-fields", "#prep-protocol-fields"):
+        for widget_id in ("#prep-structure-fields", "#prep-card-ff", "#prep-card-solvent", "#prep-protocol-fields"):
             self.query_one(widget_id).display = not ready
+        self.query_one("#prep-card-params").border_title = "3 · Run settings" if ready else "5 · Simulation parameters"
+        self.query_one("#prep-card-save").border_title = "4 · Save" if ready else "6 · Save"
         self.query_one("#prep-save", Button).label = "Save run settings" if ready else \
-            "Save settings and rewrite MDP files"
+            "Save settings and write MDP files"
         self.query_one("#prep-settings-note", Static).update(READY_NOTE if ready else BUILD_NOTE)
+        self._set_stage()
         if not self.project:
             self._preview_steps()
+
+    def _set_stage(self) -> None:
+        """Unlock the cards in order: folder → input files → settings (only once the project exists)."""
+        project, folder_open = self.project, bool(self.workdir or self.project)
+        self.query_one("#prep-card-files").disabled = not folder_open
+        self.query_one("#prep-setup", Button).disabled = not self.workdir or bool(project)
+        for card in ("#prep-card-ff", "#prep-card-solvent", "#prep-card-params", "#prep-card-save"):
+            self.query_one(card).disabled = not project
+        self.query_one("#prep-save", Button).disabled = not project
+        self._update_ready()
+
+    def _update_ready(self) -> None:
+        """Right-hand Status card: what is left to do, or that the simulation is ready to run."""
+        project = self.project
+        configured = bool(project and project.settings.configured)
+        ready_made = bool(project and project.settings.mode == "readymade")
+        text = Text()
+        tick = lambda done, label: text.append(("  ✓ " if done else "  ○ ") + label + "\n",  # noqa: E731
+                                               style="green" if done else "dim")
+        tick(bool(self.workdir or project), "1 Project folder created or opened")
+        tick(bool(project), "2 Input files added and project created")
+        tick(configured, "3–6 Run settings saved" if ready_made else
+             "3–6 Force field, solvent, ions and parameters saved (MDP files written)")
+        if not configured:
+            text.append("\n○ NOT READY YET", style="bold yellow")
+            nxt = ("Create or open a project folder (card 1)." if not (self.workdir or project) else
+                   "Import or fetch a structure, then press Create project (card 2)." if not project else
+                   "Check cards 3–5, then press Save (card 6).")
+            text.append(f" · next: {nxt}", style="yellow")
+        else:
+            running = project.running_step()
+            failed = next((k for k in project.step_keys if project.display_status(k) == "failed"), None)
+            remaining = [k for k in project.step_keys if project.display_status(k) not in ("done", "provided")]
+            titles = project.step_by_key
+            if running:
+                text.append(f"\n▶ RUNNING: {titles[running].title}", style="bold yellow")
+                if self.run_all:
+                    text.append(" · Run all is on: the next steps follow automatically.", style="yellow")
+            elif failed:
+                text.append(f"\n✗ {titles[failed].title.upper()} FAILED", style="bold red")
+                text.append(" · read its log and checks below, fix, then Re-run step.", style="red")
+            elif not remaining:
+                text.append("\n✓ ALL STEPS DONE", style="bold green")
+            else:
+                text.append("\n● READY TO RUN", style="bold green")
+                text.append(f" · {len(remaining)} step(s) left, next: {titles[remaining[0]].title}. "
+                            "Use Run step for one at a time, or Run all to the end.", style="green")
+        self.query_one("#prep-ready", Static).update(text)
+        card = self.query_one("#prep-ready-card")
+        card.styles.border = ("round", "green" if configured and not (project and any(
+            project.display_status(k) == "failed" for k in project.step_keys)) else "ansi_blue")
 
     def _preview_steps(self) -> None:
         self._render_steps(force=True)
@@ -589,7 +673,7 @@ class GromacsPrepPane(Horizontal):
             raise ValueError(f"{label} must be at least {minimum:g}.")
         return value
 
-    def _form_settings(self, base: pp.Settings | None = None) -> pp.Settings:
+    def _form_settings(self, base: pp.Settings | None = None, require_forcefield: bool = True) -> pp.Settings:
         s = pp.Settings(**vars(base)) if base else pp.Settings()
         if base is None:
             s.mode = self._mode()
@@ -607,16 +691,23 @@ class GromacsPrepPane(Horizontal):
             return s  # the system's own MDPs and force field are used
         forcefield = self.query_one("#prep-ff", Select).value
         water = self.query_one("#prep-water", Select).value
-        if not isinstance(forcefield, str) or not forcefield:
+        if require_forcefield and (not isinstance(forcefield, str) or not forcefield):
             raise ValueError("Choose a force field.")
-        if not isinstance(water, str) or not water:
+        if require_forcefield and (not isinstance(water, str) or not water):
             raise ValueError("Choose a water model.")
-        s.forcefield, s.water, s.family = forcefield, water, pp.forcefield_family(forcefield)
+        if isinstance(forcefield, str) and forcefield:
+            s.forcefield, s.family = forcefield, pp.forcefield_family(forcefield)
+        if isinstance(water, str) and water:
+            s.water = water
         s.ignh = self.query_one("#prep-ignh", Checkbox).value
         s.box_type = str(self.query_one("#prep-boxtype", Select).value)
         s.box_distance = self._number("#prep-boxd", "Edge distance", minimum=0.5)
         s.salt = str(self.query_one("#prep-salt", Select).value)
         s.concentration = self._number("#prep-conc", "Concentration", minimum=0)
+        s.extra_salts = self._extra_salts()
+        names = [s.salt] + [name for name, _ in s.extra_salts]
+        if len(set(names)) != len(names):
+            raise ValueError("List each salt once.")
         s.neutralize = self.query_one("#prep-neutral", Checkbox).value
         s.temperature = self._number("#prep-temp", "Temperature", minimum=1)
         s.pressure = self._number("#prep-press", "Pressure", minimum=0)
@@ -643,6 +734,10 @@ class GromacsPrepPane(Horizontal):
         self.query_one("#prep-ignh", Checkbox).value = s.ignh
         self.query_one("#prep-boxtype", Select).value = s.box_type
         self.query_one("#prep-salt", Select).value = s.salt
+        for row in self.query(".extra-salt"):
+            row.remove()
+        for name, molar in s.extra_salts:
+            self._add_salt_row(name, float(molar))
         self.query_one("#prep-neutral", Checkbox).value = s.neutralize
         self.query_one("#prep-device", Select).value = s.device
         for widget_id, value in (("#prep-boxd", s.box_distance), ("#prep-conc", s.concentration),
@@ -693,16 +788,14 @@ class GromacsPrepPane(Horizontal):
             self.query_one("#prep-mode-pdb", RadioButton).value = True
         if len(found) == 1:
             self.query_one("#prep-structure", Input).value = str(found[0])
-            return f"Found {found[0].name}; it is set as the structure. Check the settings, then Set up project."
+            return f"Found {found[0].name}; it is set as the structure. Press Create project (card 2)."
         self.query_one("#prep-found", Select).set_options([(str(p.relative_to(folder)), str(p)) for p in found])
-        return f"Found {len(found)} structures: choose one under Structure, then Set up project."
+        return f"Found {len(found)} structures: choose one under Structure, then press Create project (card 2)."
 
     def _use_workdir(self, folder: Path, created: bool) -> None:
         """A folder is open but has no project yet: the form is unlocked and Create sets it up."""
         self.workdir = folder
         self._mode_changed()
-        create = self.query_one("#prep-create", Button)
-        create.label, create.disabled = "Set up project", False
         self.query_one("#prep-close", Button).disabled = False
         status = Text(("Created " if created else "Opened ") + str(folder), style="green")
         status.append("\n" + self._show_found(folder), style="yellow")
@@ -720,6 +813,10 @@ class GromacsPrepPane(Horizontal):
         self.query_one("#prep-ready-structure-fields").display = False
         self.detected = None
         self.query_one("#prep-mode-pdb", RadioButton).value = True
+        for row in self.query(".extra-salt"):
+            row.remove()
+        self.query_one("#prep-salt", Select).value = "NaCl"
+        self.query_one("#prep-conc", Input).value = "0.15"
 
     def _close_project(self, message: str = "") -> None:
         """Leave the open project (its runs keep going) and unlock the form for a new set-up."""
@@ -731,8 +828,7 @@ class GromacsPrepPane(Horizontal):
         self.mdp_loaded_for, self.mdp_dirty = "", False
         self.log_key, self.log_offset = "", 0
         self._lock_inputs(False)
-        create = self.query_one("#prep-create", Button)
-        create.label, create.disabled = "Create project", False
+        self.query_one("#prep-create", Button).disabled = False
         self.query_one("#prep-save", Button).disabled = True
         self.query_one("#prep-close", Button).disabled = True
         self.query_one("#prep-reset", Button).disabled = True
@@ -769,7 +865,7 @@ class GromacsPrepPane(Horizontal):
             self._use_workdir(folder, created=False)
             self.query_one("#prep-project-status", Static).update(Text(
                 f"Started over in {folder}. Choose a starting point, add a structure (Import or Fetch PDB), then press "
-                "Set up project." + (f"\nOld step states archived in {pp.META}/{archive.name}." if archive else ""),
+                "Create project (card 2)." + (f"\nOld step states archived in {pp.META}/{archive.name}." if archive else ""),
                 style="yellow"))
 
         self.app.push_screen(ConfirmDialog(
@@ -786,7 +882,7 @@ class GromacsPrepPane(Horizontal):
                 self._use_workdir(folder, created=False)
             else:
                 self.query_one("#prep-project-status", Static).update(
-                    Text(f"{folder} does not exist. Press Create project to make it.", style="yellow"))
+                    Text(f"{folder} does not exist. Press Create folder to make it.", style="yellow"))
             return
         try:
             project.load()
@@ -803,9 +899,7 @@ class GromacsPrepPane(Horizontal):
         if project.settings.mode == "readymade":
             opened.append(f"\n{project.settings.layout} system · {project.settings.forcefield}", style="dim")
         self.query_one("#prep-project-status", Static).update(opened)
-        self.query_one("#prep-save", Button).disabled = False
-        create = self.query_one("#prep-create", Button)
-        create.label, create.disabled = "Create project", True
+        self.query_one("#prep-create", Button).disabled = True
         self.query_one("#prep-close", Button).disabled = False
         self.query_one("#prep-reset", Button).disabled = False
         self.selected = project.running_step() or project.next_step() or project.step_keys[-1]
@@ -815,7 +909,8 @@ class GromacsPrepPane(Horizontal):
         if not quiet:
             self.app.notify(f"Opened project {project.root.name}")
 
-    def _create_project(self) -> None:
+    def _create_folder(self) -> None:
+        """Card 1: make the project folder (or open it if it already holds a project)."""
         folder = self._folder()
         if not folder:
             self.app.notify("Enter a project folder first.", severity="warning")
@@ -823,96 +918,123 @@ class GromacsPrepPane(Horizontal):
         if pp.Project(folder).exists():
             self._open_project(folder)
             return
-        if self.workdir is None or self.workdir.resolve() != folder.resolve():
-            try:
-                created = not folder.exists()
-                folder.mkdir(parents=True, exist_ok=True)
-            except OSError as error:
-                parent = next((p for p in folder.parents if p.exists()), None)
-                hint = (f"\nYou cannot write in {parent}; choose a folder inside one you own "
-                        "(your home folder or a drive under /mnt/<letter>/).") if isinstance(error, PermissionError) \
-                    and parent else ""
-                self.query_one("#prep-project-status", Static).update(
-                    Text(f"Could not create {folder}: {error.strerror or error}{hint}", style="red"))
-                return
-            self._use_workdir(folder, created=created)
+        try:
+            created = not folder.exists()
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            parent = next((p for p in folder.parents if p.exists()), None)
+            hint = (f"\nYou cannot write in {parent}; choose a folder inside one you own "
+                    "(your home folder or a drive under /mnt/<letter>/).") if isinstance(error, PermissionError) \
+                and parent else ""
+            self.query_one("#prep-project-status", Static).update(
+                Text(f"Could not create {folder}: {error.strerror or error}{hint}", style="red"))
+            return
+        if self.project:
+            self._close_project()
+        self._use_workdir(folder, created=created)
+
+    def _setup_project(self) -> None:
+        """Card 2: create the project from the input files; the settings cards unlock afterwards."""
+        folder, status = self.workdir, self.query_one("#prep-setup-status", Static)
+        if not folder:
+            status.update(Text("Create or open a project folder first (card 1).", style="red"))
             return
         try:
-            settings = self._form_settings()
+            settings = self._form_settings(require_forcefield=False)
         except ValueError as error:
-            self.query_one("#prep-project-status", Static).update(Text(str(error), style="red"))
+            status.update(Text(str(error), style="red"))
             return
         if settings.mode == "readymade" and not self.detected:
-            self.query_one("#prep-project-status", Static).update(
-                Text("Enter a ready-made system folder that is recognised (see Starting point).", style="red"))
+            status.update(Text("Enter a ready-made system folder that is recognised.", style="red"))
             return
         if settings.mode != "readymade" and not settings.structure:
-            self.query_one("#prep-project-status", Static).update(Text("Choose a structure file.", style="red"))
+            status.update(Text("Choose a structure: Import it, Fetch PDB, or type its path.", style="red"))
+            return
+        if settings.mode == "prepared" and not settings.topology:
+            status.update(Text("Choose the topology (.top) of the prepared system.", style="red"))
             return
 
-        def go(ok: bool | None) -> None:
+        def go(ok: bool | None = True) -> None:
             if not ok:
                 return
-            self.workdir = None
             project = pp.Project(folder)
             try:
                 done = project.create(settings)
             except (OSError, ValueError) as error:
-                self.query_one("#prep-project-status", Static).update(Text(f"Could not create: {error}", style="red"))
+                status.update(Text(f"Could not create the project: {error}", style="red"))
                 return
-            self.query_one("#prep-project-status", Static).update(Text("\n".join(done), style="green"))
+            self.workdir = None
             self._open_project(folder, quiet=True)
+            follow = ("Next: check Run settings, then Save." if settings.mode == "readymade" else
+                      "Next: choose the force field, solvent, ions and parameters (cards 3–5), then Save (card 6).")
+            status.update(Text("\n".join(done) + "\n" + follow, style="green"))
 
-        non_empty = folder.exists() and any(folder.iterdir())
         if settings.mode == "readymade":
             system = self.detected
             if system.folder.resolve() == folder.resolve():
-                self.query_one("#prep-project-status", Static).update(Text(
-                    "Choose a different project (output) folder; the input folder is left as it is.", style="red"))
+                status.update(Text("Choose a different project (output) folder; the input folder is left "
+                                   "as it is.", style="red"))
                 return
-            message = (f"Copy the {system.layout} system ({system.forcefield}) from\n{system.folder}\ninto "
-                       f"{folder} and run its {len(system.stages)} stages there with its own MDP files?\n\n"
-                       + " → ".join(stage["title"] for stage in system.stages))
+            self.app.push_screen(ConfirmDialog(
+                f"Copy the {system.layout} system ({system.forcefield}) from\n{system.folder}\ninto {folder} "
+                f"and run its {len(system.stages)} stages there with its own MDP files?\n\n"
+                + " → ".join(stage["title"] for stage in system.stages)), go)
         else:
-            message = (f"Create a project in {folder}?\n\n"
-                       f"Starting point: {'PDB → pdb2gmx' if settings.mode == 'pdb' else 'prepared system, start at ' + START_LABELS[settings.start_at]}\n"
-                       f"Force field {settings.forcefield}, water {settings.water} "
-                       f"({pp.NONBONDED[settings.family][0]}).")
-        if non_empty:
-            message += "\n\nThe folder is not empty; files with the workflow's names will be overwritten."
-        self.app.push_screen(ConfirmDialog(message), go)
+            go()
+
+    # ------------------------------------------------------------------ salts
+    def _add_salt_row(self, salt: str = "KCl", molar: float = 0.0) -> None:
+        row = Horizontal(Select(SALT_OPTIONS, value=salt, allow_blank=False),
+                         Input(f"{molar:g}"), Static("M", classes="unit"),
+                         Button("✕", classes="remove-salt", tooltip="Remove this salt"),
+                         classes="salt-row extra-salt")
+        self.query_one("#prep-salts").mount(row)
+
+    def _extra_salts(self) -> list[list]:
+        salts = []
+        for row in self.query(".extra-salt"):
+            name = row.query_one(Select).value
+            try:
+                molar = float(row.query_one(Input).value)
+            except ValueError:
+                raise ValueError(f"{name}: enter the concentration in mol/L.") from None
+            if molar < 0:
+                raise ValueError(f"{name}: the concentration cannot be negative.")
+            salts.append([str(name), molar])
+        return salts
 
     def _save_settings(self) -> None:
+        """Card 6: save the settings and write the MDP files; the steps may then run."""
         if not self.project:
             return
+        status = self.query_one("#prep-settings-status", Static)
         try:
             settings = self._form_settings(self.project.settings)
         except ValueError as error:
-            self.query_one("#prep-settings-status", Static).update(Text(str(error), style="red"))
+            status.update(Text(str(error), style="red"))
             return
+        first_time = not self.project.settings.configured
 
-        if settings.mode == "readymade":
-            self.project.settings = settings
-            self.project.save()
-            self._refresh_info()
-            self.query_one("#prep-settings-status", Static).update(
-                Text("Saved. Used from the next step you run.", style="green"))
-            return
-
-        def go(ok: bool | None) -> None:
+        def go(ok: bool | None = True) -> None:
             if not ok or not self.project:
                 return
+            settings.configured = True
             self.project.settings = settings
             written = self.project.write_mdps(overwrite=True)
             self.project.save()
             self.mdp_loaded_for = ""
             self._select(self.selected)
-            self.query_one("#prep-settings-status", Static).update(
-                Text(f"Saved. {len(written)} MDP files rewritten.", style="green"))
+            self._set_stage()
+            status.update(Text(f"Saved. {len(written)} MDP files written. " if written else "Saved. ",
+                               style="green")
+                          + Text("Ready to run: see Status on the right.", style="bold green"))
 
-        self.app.push_screen(ConfirmDialog(
-            "Save these settings and rewrite all MDP files from them? Hand edits in the MDP files will be "
-            "replaced. Steps already run keep their results; re-run them to use the new settings."), go)
+        if first_time or settings.mode == "readymade":
+            go()
+        else:
+            self.app.push_screen(ConfirmDialog(
+                "Save these settings and rewrite all MDP files from them? Hand edits in the MDP files will be "
+                "replaced. Steps already run keep their results; re-run them to use the new settings."), go)
 
     # ------------------------------------------------------------------ steps
     def _status(self, key: str) -> str:
@@ -1144,7 +1266,9 @@ class GromacsPrepPane(Horizontal):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         handlers = {
             "prep-open": lambda: self._folder() and self._open_project(self._folder()),
-            "prep-create": self._create_project,
+            "prep-create": self._create_folder,
+            "prep-setup": self._setup_project,
+            "prep-add-salt": lambda: self._add_salt_row(),
             "prep-fetch": self._fetch,
             "prep-import": self._import,
             "prep-import-show": lambda: self._toggle_panel("import"),
@@ -1158,6 +1282,11 @@ class GromacsPrepPane(Horizontal):
             "prep-continue": lambda: self._launch(self.selected, resume=True),
             "prep-mdp-save": self._save_mdp,
         }
+        if event.button.has_class("remove-salt"):
+            event.stop()
+            if event.button.parent:
+                event.button.parent.remove()
+            return
         handler = handlers.get(event.button.id or "")
         if handler:
             event.stop()
@@ -1171,6 +1300,7 @@ class GromacsPrepPane(Horizontal):
         if self.query_one("#prep-fix", Checkbox).disabled and int(time.time()) % 5 == 0:
             self._check_pdbfixer()
         project = self.project
+        self._update_ready()
         if not project:
             return
         for key in project.refresh():

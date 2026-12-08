@@ -13,6 +13,7 @@ from textual.widgets import Button, Footer, Header, Input, Static, TabbedContent
 from gromacs_tui_tab import GromacsPrepPane
 from home_tab import HomePane
 from monitor_tab import MonitorPane
+from tools_tab import ToolsPane
 from ui_common import render_checks
 
 
@@ -97,6 +98,8 @@ class MDPipelineApp(App[None]):
                 yield GromacsPrepPane()
             with TabPane("Monitor", id="monitor"):
                 yield MonitorPane()
+            with TabPane("Tools", id="tools"):
+                yield ToolsPane()
             with TabPane("Analysis", id="analysis"):
                 with VerticalScroll():
                     yield Static(

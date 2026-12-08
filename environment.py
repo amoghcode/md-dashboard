@@ -16,9 +16,10 @@ from typing import Any, Sequence
 
 MINIMUM_PYTHON = (3, 10)
 DEVELOPMENT_PACKAGES = {"pytest"}
-OPTIONAL_PACKAGES = ("MDAnalysis", "biopython", "pdbfixer")
+OPTIONAL_PACKAGES = ("MDAnalysis", "biopython", "pdbfixer", "parmed")
 OPTIONAL_PURPOSE = {
     "pdbfixer": "GROMACS-TUI 'Fetch': rebuilds missing atoms and loops in PDB structures (installs OpenMM).",
+    "parmed": "Tools tab 'Force-field converter': AMBER / CHARMM / GROMACS system conversion.",
 }
 VERSION_PATTERN = re.compile(r"GROMACS version:\s*([^\s]+)", re.IGNORECASE)
 GPU_SUPPORT_PATTERN = re.compile(r"GPU support:\s*([^\r\n]+)", re.IGNORECASE)

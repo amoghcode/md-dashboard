@@ -102,7 +102,7 @@ def test_force_stop_kills_a_step_that_ignores_sigterm(tmp_path):
     (tmp_path / "in.pdb").write_text(PDB)
     project = pp.Project(tmp_path / "p")
     project.create(pp.Settings(mode="pdb", structure=str(tmp_path / "in.pdb"), forcefield="charmm27",
-                               water="tip3p", family="charmm"))
+                               water="tip3p", family="charmm", configured=True))
     project.launch("topology", (str(fake),), dict(os.environ), None)
     time.sleep(1)
     assert project.stop("topology") is True
@@ -156,3 +156,30 @@ def test_import_copies_files_and_folders(tmp_path):
 def test_user_path_fixes_upper_case_drive_mounts():
     assert pp.user_path("/mnt/C/Users") == Path("/mnt/c/Users")
     assert pp.user_path("C:") == Path("/mnt/c")
+
+
+def test_chain_gaps_and_seqres_kept(tmp_path):
+    pdb = ("SEQRES   1 A    4  GLY MSE ALA GLY\n" + PDB.replace("ATOM      6  N   ALA B   1",
+           "ATOM      6  N   ALA A   7"))
+    result = pp.fetch_pdb("1abc", tmp_path, get=lambda url, timeout=30: pdb.encode() if url.endswith(".pdb")
+                          else fake_get(url))
+    text = result.path.read_text()
+    assert "SEQRES   1 A    4  GLY MET ALA GLY" in text           # sequence kept, MSE -> MET to match
+    assert pp.chain_gaps(result.path) == ["chain A: residues 3-6 missing"]
+    assert any("residues 3-6 missing" in note for note in result.notes)
+
+
+def test_several_salts_run_genion_in_turn(tmp_path):
+    ff = tmp_path / "ff.ff"
+    ff.mkdir()
+    (ff / "ions.itp").write_text("".join(f"[ moleculetype ]\n{n} 1\n" for n in ("NA", "CL", "MG", "K")))
+    project = pp.Project(tmp_path / "p")
+    project.settings = pp.Settings(salt="NaCl", concentration=0.15, extra_salts=[["MgCl2", 0.01], ["KCl", 0]])
+    project._reset_records()
+    project.forcefield_folders = lambda top: [ff]
+    commands = project.commands("ions", ("gmx",), None)
+    genion = [c for c in commands if "genion" in c]
+    assert len(genion) == 2                                         # KCl at 0 M is skipped
+    assert "-pname MG -nname CL -pq 2 -conc 0.01" in genion[0] and "-neutral" not in genion[0]
+    assert "-o ions_1.gro" in genion[0] and "-c ions_1.gro" in commands[3]
+    assert "-pname NA -nname CL -conc 0.15 -neutral" in genion[1] and "-o solv_ions.gro" in genion[1]

@@ -87,8 +87,9 @@ class Settings:
     family: str = ""                  # charmm | amber | opls | gromos | generic
     box_type: str = "dodecahedron"
     box_distance: float = 1.0
-    salt: str = "NaCl"
+    salt: str = "NaCl"                # main salt: also neutralises the system
     concentration: float = 0.15
+    extra_salts: list = field(default_factory=list)  # [[salt, molar], ...] added before the main salt
     neutralize: bool = True
     solvent_group: str = "SOL"
     temperature: float = 300.0
@@ -105,11 +106,18 @@ class Settings:
     layout: str = ""                  # CHARMM-GUI | md-dashboard
     index: str = ""                   # index file in the project, passed to grompp -n
     stages: list = field(default_factory=list)   # dicts: key title kind tool summary coords ref cpt
+    configured: bool = False          # simulation settings saved (MDPs written): steps may run
 
     @classmethod
     def from_dict(cls, data: dict) -> "Settings":
         known = {f.name for f in fields(cls)}
+        data = {"configured": True, **data}  # projects made before this flag were configured at creation
         return cls(**{k: v for k, v in data.items() if k in known})
+
+    def salts(self) -> list[tuple[str, float]]:
+        """Salts in the order genion adds them: extra salts first, the main (neutralising) salt last."""
+        extra = [(str(name), float(conc)) for name, conc in self.extra_salts if float(conc) > 0]
+        return extra + [(self.salt, float(self.concentration))]
 
 
 def forcefield_family(name: str) -> str:
@@ -251,7 +259,11 @@ def solvent_box(water: str) -> str:
     return "spc216.gro"
 
 
-ION_NAMES = {"NA": ("NA", "SOD", "NA+", "Na+", "Na"), "K": ("K", "POT", "K+"), "CL": ("CL", "CLA", "CL-", "Cl-", "Cl")}
+ION_NAMES = {"NA": ("NA", "SOD", "NA+", "Na+", "Na"), "K": ("K", "POT", "K+"), "CL": ("CL", "CLA", "CL-", "Cl-", "Cl"),
+             "MG": ("MG", "MG2+", "Mg2+", "Mg"), "CA": ("CAL", "CA", "CA2+", "Ca2+", "Ca")}
+# salt -> (cation key, cation charge, anion key, anion charge)
+SALTS = {"NaCl": ("NA", 1, "CL", -1), "KCl": ("K", 1, "CL", -1),
+         "MgCl2": ("MG", 2, "CL", -1), "CaCl2": ("CA", 2, "CL", -1)}
 
 
 def molecule_types(folders: Sequence[Path]) -> set[str]:
@@ -270,11 +282,11 @@ def molecule_types(folders: Sequence[Path]) -> set[str]:
 
 
 def ion_names(salt: str, folders: Sequence[Path]) -> tuple[str | None, str | None]:
-    """Cation and anion molecule names the force field defines for NaCl or KCl."""
+    """Cation and anion molecule names the force field defines for a salt in SALTS."""
     available = molecule_types(folders)
-    cation_key = "K" if salt.upper() == "KCL" else "NA"
+    cation_key, _, anion_key, _ = SALTS.get(salt, SALTS["NaCl"])
     pick = lambda key: next((n for n in ION_NAMES[key] if n in available), None)  # noqa: E731
-    return pick(cation_key), pick("CL")
+    return pick(cation_key), pick(anion_key)
 
 
 def copy_includes(topology: Path, destination: Path) -> list[str]:
@@ -504,8 +516,12 @@ def fetch_pdb(pdb_id: str, destination: Path, protein_only: bool = True, chains:
             if record == "ATOM" and len(line) > 16:
                 line = line[:16] + " " + line[17:]
             kept.append(line)
-        elif record in ("CRYST1",):
+        elif record == "CRYST1":
             kept.append(line)
+        elif record == "SEQRES" and (not wanted or (len(line) > 11 and line[11] in wanted)):
+            for name, (standard, _) in MODIFIED_RESIDUES.items():  # keep it matching the converted residues
+                line = line[:19] + re.sub(rf"\b{name}\b", standard, line[19:])
+            kept.append(line)  # the full sequence: PDBFixer needs it to see missing residues
     if not any(line.startswith("ATOM") for line in kept):
         raise ValueError(f"{code}: no protein atoms left after cleaning.")
     kept.append("END")
@@ -526,7 +542,29 @@ def fetch_pdb(pdb_id: str, destination: Path, protein_only: bool = True, chains:
         result.notes.append(f"Dropped {altlocs} alternate-location atoms (kept location A).")
     if wanted:
         result.notes.append("Kept chain(s) " + ", ".join(sorted(wanted)) + ".")
+    result.notes += [f"Gap: {gap}." for gap in chain_gaps(clean)]
     return result
+
+
+def chain_gaps(pdb: Path) -> list[str]:
+    """Internal breaks in each chain from residue numbering, e.g. 'chain A: residues 123-135 missing'.
+    pdb2gmx would join the residues on either side with one long bond."""
+    previous: dict[str, int] = {}
+    gaps = []
+    for line in pdb.read_text(errors="replace").splitlines():
+        if not line.startswith("ATOM") or len(line) < 27:
+            continue
+        chain = line[21]
+        try:
+            number = int(line[22:26])
+        except ValueError:
+            continue
+        last = previous.get(chain)
+        if last is not None and number > last + 1:
+            gaps.append(f"chain {chain.strip() or '-'}: residues {last + 1}-{number - 1} missing"
+                        if number - last > 2 else f"chain {chain.strip() or '-'}: residue {last + 1} missing")
+        previous[chain] = number
+    return gaps
 
 
 def pdbfixer_available() -> bool:
@@ -567,6 +605,10 @@ def repair_pdb(path: Path) -> tuple[Path, list[str]]:
         notes.append("Replaced non-standard residues: " + ", ".join(replaced[:6]) + ".")
     if not notes:
         notes.append("PDBFixer found nothing missing.")
+    remaining = chain_gaps(out)
+    if remaining:
+        notes.append("Still missing (not rebuilt): " + "; ".join(remaining)
+                     + ". pdb2gmx will join across these gaps; check the structure.")
     return out, notes
 
 
@@ -936,6 +978,7 @@ class Project:
             (self.root / sub).mkdir(parents=True, exist_ok=True)
         if settings.mode == "readymade":
             done += self._create_ready_made(settings)
+            settings.configured = True  # a ready-made system brings its own MDPs
             self.save()
             return done
         structure = Path(settings.structure).expanduser()
@@ -1103,6 +1146,8 @@ class Project:
         running = self.running_step()
         if running:
             return f"{self.step_by_key[running].title} is running."
+        if not self.settings.configured:
+            return "Save the simulation settings first (left panel: Save settings and write MDP files)."
         keys, by_key = self.step_keys, self.step_by_key
         for earlier in keys[: keys.index(key)]:
             status = self.display_status(earlier)
@@ -1141,16 +1186,27 @@ class Project:
             return [f"cp {META}/topol.after-box.top topol.top",
                     f"{g} solvate -cp newbox.gro -cs {solvent_box(s.water)} -o solv.gro -p topol.top"]
         if key == "ions":
-            cation, anion = ion_names(s.salt, self.forcefield_folders(data_top))
-            if not cation or not anion:
-                raise ValueError(f"Could not find {s.salt} ion names in the force field "
-                                 f"({s.forcefield or 'topology folder'}).")
-            neutral = " -neutral" if s.neutralize else ""
             group = water_group(self.meta / "topol.after-solvate.top", s.solvent_group)
-            return [f"cp {META}/topol.after-solvate.top topol.top",
-                    f"{g} grompp -f mdp/ions.mdp -c solv.gro -p topol.top -o ions.tpr{maxwarn}",
-                    f"printf '%s\\n' {shlex.quote(group)} | {g} genion -s ions.tpr -o solv_ions.gro "
-                    f"-p topol.top -pname {cation} -nname {anion} -conc {s.concentration:g}{neutral}"]
+            folders = self.forcefield_folders(data_top)
+            commands = [f"cp {META}/topol.after-solvate.top topol.top"]
+            salts = s.salts()
+            coordinates = "solv.gro"
+            for index, (salt, molar) in enumerate(salts):
+                cation, anion = ion_names(salt, folders)
+                if not cation or not anion:
+                    raise ValueError(f"Could not find {salt} ion names in the force field "
+                                     f"({s.forcefield or 'topology folder'}).")
+                _, pq, _, nq = SALTS.get(salt, SALTS["NaCl"])
+                last = index == len(salts) - 1
+                output = "solv_ions.gro" if last else f"ions_{index + 1}.gro"
+                neutral = " -neutral" if last and s.neutralize else ""
+                charges = (f" -pq {pq}" if pq != 1 else "") + (f" -nq {nq}" if nq != -1 else "")
+                commands += [
+                    f"{g} grompp -f mdp/ions.mdp -c {coordinates} -p topol.top -o ions.tpr{maxwarn}",
+                    f"printf '%s\\n' {shlex.quote(group)} | {g} genion -s ions.tpr -o {output} "
+                    f"-p topol.top -pname {cation} -nname {anion}{charges} -conc {molar:g}{neutral}"]
+                coordinates = output
+            return commands
         step = STEP_BY_KEY[key]
         extract = [f"printf '%s\\n\\n' {term} | {g} energy -f {key}.edr -o checks/{key}_{term.lower()}.xvg"
                    for term in self.energy_terms(key)]
@@ -1362,6 +1418,17 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
             metrics["charge"] = charge
             add("info", f"Total charge {charge:+g} e; the Ions step neutralises it.")
         add("info", f"Force field {s.forcefield}, water {s.water}.")
+        long_bonds = sorted(set(re.findall(r"Long Bond \((\d+)-(\d+) = ([\d.]+) nm\)", log)))
+        if long_bonds:
+            first = long_bonds[0]
+            add("fail", f"{len(long_bonds)} bond(s) longer than normal, e.g. atoms {first[0]}-{first[1]} at "
+                        f"{float(first[2]):.2f} nm: a chain break (missing residues) was joined by one bond. "
+                        "Rebuild the gap (Fetch PDB with PDBFixer, or model it) before going on.")
+            metrics["long_bonds"] = len(long_bonds)
+        source = next(root.glob("input.pdb"), None)
+        if source:
+            for gap in chain_gaps(source):
+                add("warn", f"Input structure gap: {gap}.")
     elif key == "box":
         atoms, box = _gro_atoms_and_box(root / "newbox.gro")
         if box:
@@ -1385,13 +1452,19 @@ def check_step(project: Project, key: str) -> tuple[list[Check], dict]:
             add("warn", f"No water entry in [ molecules ]; check the solvent group name.")
     elif key == "ions":
         before = re.findall(r"System has non-zero total charge:\s*(-?\d+\.?\d*)", log)
-        added = re.search(r"Will try to add (\d+) (\S+) ions and (\d+) (\S+) ions", log)
-        if added:
-            n_pos, cation, n_neg, anion = int(added.group(1)), added.group(2), int(added.group(3)), added.group(4)
-            metrics.update(cations=n_pos, anions=n_neg, cation=cation, anion=anion)
-            add("ok", f"Added {n_pos} {cation} and {n_neg} {anion}.")
-            charge = float(before[-1]) if before else 0.0
-            final = charge + n_pos - n_neg
+        blocks = re.findall(r"Will try to add (\d+) (\S+) ions and (\d+) (\S+) ions", log)
+        if blocks:
+            salts = s.salts()[-len(blocks):] if len(s.salts()) >= len(blocks) else [(s.salt, 0)] * len(blocks)
+            charge = float(before[0]) if before else 0.0
+            final = charge
+            added_text = []
+            for (n_pos, cation, n_neg, anion), (salt, _) in zip(blocks, salts):
+                _, pq, _, nq = SALTS.get(salt, SALTS["NaCl"])
+                final += int(n_pos) * pq + int(n_neg) * nq
+                added_text.append(f"{n_pos} {cation} and {n_neg} {anion}")
+            n_pos, cation, n_neg, anion = blocks[-1]
+            metrics.update(cations=int(n_pos), anions=int(n_neg), cation=cation, anion=anion)
+            add("ok", "Added " + "; ".join(added_text) + ".")
             metrics["net_charge"] = final
             if s.neutralize and abs(final) > 1e-3:
                 add("fail", f"Net charge after ions is {final:+g} e (expected 0).")

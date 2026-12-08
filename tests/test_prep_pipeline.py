@@ -105,6 +105,8 @@ def test_prepared_system_copies_included_files_and_detects_forcefield(tmp_path):
     assert (root / "toppar" / "LIG.itp").exists() and (root / "toppar" / "posre_LIG.itp").exists()
     assert not (root / "unrelated.itp").exists()
     assert [project.display_status(k) for k in pp.STEP_KEYS] == ["provided"] * 4 + ["pending"] * 4
+    assert "Save the simulation settings" in project.blocker("em")  # settings not saved yet
+    project.settings.configured = True
     assert project.next_step() == "em" and project.blocker("em") is None
     assert project.blocker("nvt") == "Run Minimisation first (pending)."
     assert all(project.mdp_path(k).exists() for k in ("ions", "em", "nvt", "npt", "md"))

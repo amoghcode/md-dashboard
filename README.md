@@ -7,6 +7,7 @@ GROMACS molecular-dynamics simulations. It has five tabs:
 | --- | --- | --- |
 | Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, and download + build of any official GROMACS release for CPU or NVIDIA GPU | available |
 | GROMACS-TUI | Build and run a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production), or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber) with its own protocol; checks after each step | available |
+| Tools | Force-field converter (AMBER / CHARMM / GROMACS, via ParmEd), MDP writer, and job-script writer for SLURM, PBS Pro, Torque, SGE and LSF | available |
 | Monitor | Every mdrun running on this machine plus watched logs and folders, in one live table with the detailed dashboard for the selected run | available |
 | Analysis | Structural and thermodynamic analysis, step by step or automated | RMSD, RMSF, RoG |
 
@@ -45,6 +46,24 @@ GROMACS molecular-dynamics simulations. It has five tabs:
 
 ## GROMACS-TUI tab
 
+The left side is filled in from top to bottom; each card unlocks when the one before it is done:
+
+1. **Project folder**: *Create folder* (or *Open* an existing one). Windows paths such as `D:\md\x`
+   are accepted under WSL.
+2. **Input files**: choose the starting point, then add files with **Import** (copy a file or folder
+   into the project) or **Fetch PDB** (download by PDB ID from RCSB; optionally protein only, with
+   alternate locations, selenomethionine and chain breaks handled, and missing atoms/loops rebuilt by
+   PDBFixer). Then **Create project**.
+3. **Force field** and water model.
+4. **Box, solvent and ions**: box shape and edge, and one or more salts (NaCl, KCl, MgCl2, CaCl2) with
+   their concentrations; the first salt also neutralises the net charge.
+5. **Simulation parameters**: temperature, pressure, stage lengths, time step, CPU/GPU.
+6. **Save** writes the settings and the MDP files.
+
+The **Status** card on the right then shows *Ready to run*; run the steps one at a time (**Run step**)
+or from start to finish (**Run all to the end**). **Close** leaves a project, **Start over** resets it
+(the old state is archived) so it can be set up again with another structure.
+
 A project is one folder. Steps use the file names of the standard GROMACS protein-in-water
 workflow and run in order:
 
@@ -69,12 +88,16 @@ workflow and run in order:
   family (CHARMM: 1.2 nm, force-switch, no dispersion correction; AMBER/OPLS: 1.0 nm with `DispCorr
   EnerPres`), V-rescale thermostat, C-rescale barostat, h-bond constraints, position restraints during
   NVT/NPT, and a recorded velocity seed. They can be edited in the tab before a step runs.
-- **Ion names** for `genion` are read from the force field (`NA`/`CL`, `SOD`/`CLA`, `K`/`POT` …). The
-  `grompp` that prepares `genion` uses cut-off electrostatics because the system is not neutral yet.
+- **Ion names** for `genion` are read from the force field (`NA`/`CL`, `SOD`/`CLA`, `K`/`POT`, `MG`,
+  `CAL` …). With several salts, `genion` runs once per salt (extra salts first, then the main salt with
+  `-neutral`). The `grompp` that prepares `genion` uses cut-off electrostatics because the system is not
+  neutral yet. The water molecule replaced is the one `solvate` wrote (`SOL`, or `TIP3` for CHARMM36).
+- **Chain breaks**: residues missing inside a chain are reported after Fetch, and a Topology step whose
+  pdb2gmx output reports long bonds fails its check, because pdb2gmx joins the gap with one bond.
 - **Running**: each step is written to `.md-dashboard/run_<step>.sh` and started detached, so the exact
   commands are kept with the data and long runs continue if the dashboard is closed (reopen the project
   to follow them). **Stop** sends SIGTERM so mdrun writes a checkpoint; **Continue from checkpoint**
-  resumes. **Run all remaining** chains steps and stops at a failure or a failed check. Re-running a step
+  resumes. **Run all to the end** chains steps and stops at a failure or a failed check. Re-running a step
   marks later steps as needing a re-run. grompp warnings are not allowed unless you raise *Max warns*.
 - **Failures** are explained under Checks: grompp warnings with their text (and the advice to fix them
   rather than raise *Max warns*), or GROMACS's fatal error message.
@@ -106,6 +129,18 @@ The force field is taken from the topology: an `#include`d `<name>.ff`, or for C
 `toppar/forcefield.itp` from its `[ defaults ]` 1-4 scaling (CHARMM 1.0/1.0, Amber 0.5/0.8333,
 OPLS 0.5/0.5). CHARMM-GUI minimises for a fixed number of steps and goes on to restrained equilibration
 whether or not Fmax reached `emtol`; for ready-made systems this is therefore a warning, not a failure.
+
+## Tools tab
+
+- **Force-field converter** (needs ParmEd, installable on the Home tab): AMBER `prmtop` + `inpcrd/rst7`
+  → GROMACS `.top/.gro`; CHARMM `psf` + `crd/pdb` + parameter files (or a `toppar` folder) → GROMACS;
+  GROMACS → AMBER; GROMACS → CHARMM (`psf/crd` + generated `prm/rtf`). Always compare atom count and
+  total charge and run a short minimisation on the result.
+- **MDP writer**: minimisation, NVT, NPT, production or the ions `.tpr`, with the nonbonded settings of
+  the chosen force-field family; edit the text before saving.
+- **Job-script writer**: SLURM, PBS Pro, Torque, SGE, LSF or plain bash. Sets nodes, MPI ranks,
+  OpenMP threads, GPUs, memory and walltime; runs `mdrun -cpi` with `-maxh` just under the walltime so a
+  resubmitted job continues from the checkpoint; optionally builds the `.tpr` with grompp first.
 
 ## Monitor tab
 
@@ -257,7 +292,7 @@ fatal-error logs, plus unit conversion, speed, ETA, and restarted simulations.
 ```text
 dashboard.py   Rich log dashboard and command-line interface
 environment.py Python dependency and GROMACS inspection/configuration
-tui.py         Textual app shell and tabs (Home, GROMACS-TUI, Monitor, Analysis)
+tui.py         Textual app shell and tabs (Home, GROMACS-TUI, Tools, Monitor, Analysis)
 jobs.py        Monitor: mdrun process discovery, incremental log following, run status
 monitor_tab.py Monitor tab UI
 home_tab.py    Home tab: overview, packages, GROMACS detection and build UI
@@ -265,6 +300,9 @@ gromacs_build.py  Release lookup, prerequisite checks, and the GROMACS builder
 ui_common.py   Shared dialog and table helpers
 prep_pipeline.py  GROMACS-TUI steps: settings, MDP generation, scripts, detached runs, checks
 gromacs_tui_tab.py  GROMACS-TUI tab UI
+tools_tab.py   Tools tab UI (converter, MDP writer, job-script writer)
+ff_convert.py  AMBER / CHARMM / GROMACS conversion with ParmEd
+job_scripts.py Cluster job scripts (SLURM, PBS Pro, Torque, SGE, LSF)
 forcefields.py  CHARMM36 port download and installation into a GROMACS
 monitor.py     Repeated observations and live metric coordination
 parser.py      MDP, progress, energy, warning, and status parsing
