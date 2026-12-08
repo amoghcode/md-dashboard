@@ -103,18 +103,22 @@ class MDPipelineApp(App[None]):
             with TabPane("Analysis", id="analysis"):
                 with VerticalScroll():
                     yield Static(
-                        "Select Structural to run RMSD, RMSF or RoG. Thermodynamic analysis is planned.",
+                        "Structural analyses run one at a time with live progress (frames, time left) and show "
+                        "their result as a plot you can read in the terminal, with a plain-language guide. "
+                        "Pick one to start; you can switch type on the analysis screen. "
+                        "Thermodynamic analysis is planned.",
                         id="analysis-intro",
                     )
                     with Horizontal(id="analysis-categories"):
                         yield Button("Structural", id="analysis-structural", variant="primary")
                         yield Button("Thermodynamic", id="analysis-thermodynamic")
                     with Vertical(id="analysis-structural-view"):
-                        yield Static("Select a method to configure and run an analysis.")
+                        yield Static("RMSD: has the structure changed?  RMSF: which parts move most?  "
+                                     "RoG: does it stay compact?")
                         with Horizontal(id="analysis-methods"):
                             yield Button("RMSD", id="analysis-rmsd")
                             yield Button("RMSF", id="analysis-rmsf")
-                            yield Button("RoG", id="analysis-rog")
+                            yield Button("Radius of gyration", id="analysis-rog")
         yield Footer()
 
     def action_refresh_environment(self) -> None:
@@ -130,7 +134,10 @@ class MDPipelineApp(App[None]):
             mode = {"analysis-rmsd": "RMSD", "analysis-rmsf": "RMSF", "analysis-rog": "RoG"}[button_id]
             self.push_screen(WorkflowScreen(mode, self.gromacs_command_text()))
         elif button_id == "analysis-structural":
-            self.query_one("#analysis-structural-view", Vertical).display = True
+            view = self.query_one("#analysis-structural-view", Vertical)
+            view.display = not view.display
+        elif button_id == "analysis-thermodynamic":
+            self.notify("Thermodynamic analysis (energy, temperature, pressure, density) is not built yet.")
 
 
 def launch_tui() -> None:

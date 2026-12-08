@@ -74,13 +74,15 @@ Five tabs across the top:
     GROMACS-TUI  build a system and run it step by step
     Monitor      every mdrun on this machine and any logs you choose to watch
     Tools        force-field converter, MDP writer, cluster job-script writer
-    Analysis     RMSD, RMSF and radius of gyration of a trajectory
+    Analysis     RMSD, RMSF and radius of gyration of a trajectory, with live
+                 progress and a readable plot of each result
 
 Cards with a title in their border group related settings. Grey (disabled) fields
 and buttons wait for an earlier step; a short line under them usually says which.
 
-Paths: type Linux paths (/home/me/md/run1) or Windows paths (D:\md\run1, D:/md/run1).
-Under WSL, Windows paths are translated to /mnt/d/... for you.
+Paths: type Linux paths (/home/me/md/run1). In GROMACS-TUI, the Tools tab and the
+benchmark you can also type Windows paths (D:\md\run1, D:/md/run1): under WSL they are
+translated to /mnt/d/... for you. Elsewhere (Monitor, Analysis) use /mnt/d/... .
 
 Keys: Ctrl+Q quit, Ctrl+R re-run the Home checks.
 
@@ -104,15 +106,18 @@ and Python packages: required, development and optional.
   - Optional packages and what they add:
         pdbfixer     rebuild missing atoms and loops of fetched PDB structures
         parmed       force-field converter in the Tools tab
-        matplotlib   charts (benchmark, energy plots)
+        matplotlib   charts (benchmark, energy plots, analysis PNGs)
+        MDAnalysis   group pre-check before an analysis (skipped without it)
+        biopython    reading and cleaning fetched PDB structures
 
 3.2 GROMACS ON THIS MACHINE
 ---------------------------
-Shows the gmx the tool found: its version, precision and GPU support.
+Shows the gmx the tool found: its version and GPU support.
 
   - To use another GROMACS, type its command or full path (gmx, gmx_mpi, or
-    /home/me/software/gromacs-2026.4-cuda/bin/gmx), press "Verify command", then
-    "Save as default". Every tab then uses it.
+    /home/me/software/gromacs-2026.4-cuda/bin/gmx) and press "Verify command".
+    Verify makes every tab use it now; "Save as default" also remembers it for the
+    next launch.
 
 3.3 GET AND BUILD GROMACS
 -------------------------
@@ -137,7 +142,8 @@ Lists the force fields inside the selected GROMACS. GROMACS does not ship CHARMM
 so this card can add the CHARMM36 port for GROMACS from the MacKerell lab.
 
   - Choose the port (the default matches what CHARMM-GUI uses) and press
-    "Add to this GROMACS". It then appears in GROMACS-TUI's force-field list.
+    "Add to this GROMACS". It then appears in GROMACS-TUI's force-field list as
+    charmm36-feb2026_cgenff-5.0 (the name of the port's folder).
 
 3.5 BENCHMARK THIS MACHINE
 --------------------------
@@ -173,7 +179,7 @@ Settings:
                     for CPU-only runs.
   MD steps          per run (default 10000). Only the second half is timed, so
                     start-up and PME tuning are not counted.
-  Repeats           runs per set-up (default 3). Results are mean +/- SD; repeats
+  Repeats           runs per set-up (default 3 on the card; 1 for benchmark.py). Results are mean +/- SD; repeats
                     are interleaved so heating affects every set-up alike.
                     Differences smaller than the SD are noise.
   Sustained min     afterwards, run the best set-up for this many minutes (10 is
@@ -220,18 +226,21 @@ files, run scripts, logs, checks and outputs.
 4.1 THE SIX CARDS
 -----------------
   1 Project folder
-        Type a path. "Create folder" makes a new empty folder and opens it;
-        "Open" opens an existing one (and lists any structures in it).
-        "Close" leaves the project. "Start over" resets it (the old state is
-        archived) and clears every field.
+        Type a path. "Create folder" makes the folder (or opens it if it exists,
+        including an existing project); "Open" opens an existing one (and lists
+        any structures in it). "Close" leaves the project. "Start over" resets
+        it (the old state is archived) and clears the input fields, salts and
+        CPU threads; run settings such as temperature keep their values.
 
   2 Input files
         Choose what you start from (you can choose before the folder exists):
           - Protein structure (PDB -> pdb2gmx): a protein in water, built here.
           - Prepared system (structure + topology): your own .gro/.pdb + .top.
           - Ready-made system folder: a CHARMM-GUI download (CHARMM36 or Amber).
-        Add files with "Import" (copy a file or folder into the project) or
-        "Fetch PDB" (download by PDB ID). Then "Create project".
+        Add files with "Import" (type or paste a path, then the "Import" button
+        next to it copies the file or folder into the project) or "Fetch PDB"
+        (type the ID, then "Fetch"). "Create project" stays grey while a download
+        is running. Then "Create project".
         Once a project is created, the input type is fixed; Close or Start over to
         change it.
 
@@ -244,7 +253,8 @@ files, run scripts, logs, checks and outputs.
         Box shape (dodecahedron saves water), Edge (nm) = minimum distance from
         protein to box edge (1.0-1.2 is usual), Water name, and salts:
         NaCl, KCl, MgCl2, CaCl2 with concentrations (mol/L). "+ Add salt" adds
-        more; the FIRST salt also neutralises the net charge.
+        more. "Neutralise the net charge with counter-ions" (ticked by default)
+        lets the FIRST salt also cancel the net charge.
 
   5 Simulation parameters
         Temp (K), Pressure (bar), NVT (ps), NPT (ps), Prod. (ns), dt (fs),
@@ -266,13 +276,13 @@ Example: the Trp-cage mini-protein 1L2Y (fast, good for a first test).
        - Rebuild missing atoms and internal loops (PDBFixer)
      Press "Fetch". The status line reports any missing residues (chain breaks).
      The structure is selected automatically. Press "Create project".
-  3. Card 3: choose a force field, e.g. charmm36 (with water tip3p) or
-     amber99sb-ildn (with tip3p).
+  3. Card 3: choose a force field, e.g. amber99sb-ildn (with tip3p), or
+     charmm36-feb2026_cgenff-5.0 (with tip3p) after adding it on the Home tab.
   4. Card 4: dodecahedron, Edge 1.0, NaCl 0.15.
   5. Card 5: for a first test, short stages: NVT 50, NPT 50, Prod. 1.
   6. Card 6: "Save settings and write MDP files".
-  7. Right side: Status shows READY TO RUN. Press "Run all to the end", or select
-     a step and press "Run step" to go one at a time.
+  7. Right side: Status shows READY TO RUN. Press "Run all to the end" (it asks
+     you to confirm), or select a step and press "Run step" to go one at a time.
 
 The steps, in order:
     1 Topology      pdb2gmx: coordinates + topology
@@ -322,20 +332,27 @@ README does, and adds checkpoint continuation between stages.
 Notes:
   - CHARMM-GUI minimises for a fixed number of steps; if the force has not fallen
     below emtol, the check is a warning, not a failure (as in CHARMM-GUI itself).
-  - Production runs as one continuous run instead of CHARMM-GUI's 10 chunks; extend
-    it with "Continue from checkpoint" after raising nsteps in the MDP editor.
+  - Production runs as one continuous run instead of CHARMM-GUI's 10 chunks.
+    To make a FINISHED production run longer, extend its .tpr and continue in a
+    terminal, in the project folder (example: 100 ns more = 100000 ps):
+        gmx convert-tpr -s step7_production.tpr -extend 100000 -o step7_ext.tpr
+        gmx mdrun -deffnm step7_production -s step7_ext.tpr -cpi step7_production.cpt
+    Editing nsteps in the MDP editor does not change a run that already has a .tpr.
 
 4.5 RUNNING, STOPPING, CONTINUING
 ---------------------------------
   - "Run step": runs the selected step. "Run all to the end": runs every remaining
     step in order and stops at a failure or a failed check.
-  - "Stop": stops mdrun cleanly (it writes a checkpoint).
+  - "Stop": stops mdrun cleanly (it writes a checkpoint). If mdrun does not respond
+    within about 15 s, the button becomes "Force stop", which kills it (no
+    checkpoint is written for the last stretch).
   - "Continue from checkpoint": resumes a stopped step from its checkpoint.
   - Each step is a script (.md-dashboard/run_<step>.sh) started in the background,
     so runs CONTINUE IF YOU CLOSE THE DASHBOARD. Reopen the project (card 1, Open)
     to follow them again.
   - MDP parameters panel: view or edit the selected step's MDP before it runs, then
-    "Save MDP". Re-running a step marks the later steps as needing a re-run.
+    "Save MDP". For a finished step the button reads "Re-run step"; re-running a
+    step marks the later steps as needing a re-run.
   - Step log panel: the live output of the selected step.
 
 4.6 CHECKS AND WHAT TO DO WHEN A STEP FAILS
@@ -380,10 +397,13 @@ Status meanings:
     error              GROMACS wrote a fatal error
     not running here   unfinished log with no local process: running elsewhere, or
                        stopped; "last write" tells you which
+    waiting            the log exists but mdrun has not written its first step yet
 
 Select a row to see its details (folder, PID, command line, energies).
-  - "Stop run (writes checkpoint)" stops it cleanly.
-  - "Open in GROMACS-TUI" opens the run's project.
+  - "Stop run (writes checkpoint)" stops it cleanly; it is active only for an mdrun
+    running on this machine.
+  - "Open in GROMACS-TUI" opens the run's project; it is active only for a run in
+    a GROMACS-TUI project folder.
 
 
 ======================================================================================
@@ -403,27 +423,80 @@ Select a row to see its details (folder, PID, command line, energies).
   pressure, time step, length, position restraints. "Generate", edit the text if
   needed, "Save MDP".
 
-6.3 CLUSTER JOB SCRIPT
+6.3 JOB SCRIPT WRITER
   Scheduler: SLURM, PBS Pro, Torque, SGE, LSF or plain bash. Set job name,
-  walltime, nodes, MPI ranks, OpenMP threads, GPUs, memory, output name and the
+  walltime (HH:MM:SS or D-HH:MM:SS, at least 10 minutes), nodes, MPI ranks, OpenMP
+  threads, GPUs, memory, queue/partition, account, e-mail, output name and the
   environment set-up lines your cluster needs (e.g. module load gromacs).
+  The script is written in each scheduler's own walltime format. SGE: the memory
+  you give is for the whole job and is divided per slot (h_vmem is per slot).
   Optionally build the .tpr inside the job with grompp. The script runs mdrun with
   -cpi and a -maxh just under the walltime, so when the job hits its time limit you
   can simply resubmit the same script and it continues from the checkpoint.
-  "Generate", check, "Save script", then on the cluster: sbatch job.sh (SLURM),
-  qsub job.sh (PBS/Torque/SGE) or bsub < job.sh (LSF).
+  "Generate", check, "Save script" (default file name: <job name>.sh; it asks
+  before overwriting), then on the cluster: sbatch job.sh (SLURM), qsub job.sh
+  (PBS/Torque/SGE) or bsub < job.sh (LSF).
 
 
 ======================================================================================
 7. ANALYSIS TAB
 ======================================================================================
 
-Press "Structural", then RMSD, RMSF or RoG (radius of gyration). Give:
-  - Topology (.tpr) and trajectory (.xtc/.trr) of the same system
-  - an optional index (.ndx) and the group to analyse (e.g. Backbone, C-alpha)
-  - start and end time in ns (-1 = to the end)
-  - a folder for the results
-Results are saved as data and plots in the chosen folder. "Back" returns.
+Three structural analyses, run ONE AT A TIME:
+    RMSD                has the structure changed from the start?    (gmx rms)
+    RMSF                which parts move the most?                    (gmx rmsf)
+    Radius of gyration  does the molecule stay compact?               (gmx gyrate)
+
+Press "Structural", then one of them. The analysis screen opens; you can switch
+type with the buttons at its top (the Group changes to the usual one for that type:
+Backbone, C-alpha, Protein, unless you have typed your own).
+
+If a project is open in GROMACS-TUI, the screen starts with its last run's .tpr and
+.xtc and the results folder <project>/analysis. Otherwise give:
+  - Topology (.tpr) and trajectory (.xtc/.trr) from the same run
+  - an optional index (.ndx) and the group (Backbone, C-alpha, Protein, System, or a
+    group from your index)
+  - Start and End in ns (-1 = to the end of the trajectory)
+  - "Make molecules whole first" (RMSD and radius of gyration): leave it ticked.
+    Untick it if gmx stops with "inconsistent shifts over periodic boundaries",
+    which happens when the trajectory holds fewer atoms than the .tpr (e.g. water
+    removed when it was saved).
+  - the results folder: each run gets its own subfolder (rmsd-<id>, rmsf-<id>,
+    rog-<id>), so nothing is overwritten.
+
+Press "Run". The Progress card shows:
+  - the phase (checking inputs, running gmx, writing plots)
+  - a progress bar, frames done of the total, the simulated time reached, the
+    speed in frames per second and the time left. gmx reports its progress only
+    now and then on long runs (every 10, 100, 1000 ... frames), so in between the
+    count is projected from the measured speed and marked with "~".
+  - a scrolling log with everything gmx prints.
+"Stop" ends the run (its partial files stay). Back and Escape wait until the run has
+ended. The time-window check is fast even for very large trajectories: only the
+frame headers are read and nothing is written next to your files.
+
+When it finishes, the result opens in its own tab (RMSD, RMSF, Radius of gyration),
+one plot per analysis. The newest result of each type in the results folder is
+shown, also after a restart (press Enter in the results-folder field to load a
+different folder). In each tab:
+  - The plot. Blue: the data. Orange: a running mean (RMSD and radius of
+    gyration), so the trend is visible through the frame-to-frame noise.
+  - Click the plot (or Tab to it), then move the cursor: Left/Right one step,
+    PgUp/PgDn 10 %, Home/End to the ends, S to hide or show the running mean. The
+    line under the plot gives the exact time (or residue) and value.
+  - "What it shows" explains the quantity in plain words; "This run" gives this
+    result's numbers: start, highest point, the last quarter's mean +/- SD, whether
+    the curve has levelled off (the change from the third to the last quarter
+    compared with the frame-to-frame scatter), and for RMSF the most and least
+    mobile residues.
+  - "Checks" lists gmx's own warnings (e.g. "topology has N atoms, whereas
+    trajectory has M") and the statistical checks.
+  - The files of the run: result.csv (the numbers), plot.png (300 dpi, for notes
+    and slides), plot.html (interactive, opens in a browser), result.xvg,
+    metadata.json (every setting and the exact gmx command), execution.log.
+Compare results between runs (e.g. wild type vs mutant, same group and window)
+rather than against fixed cut-offs.
+
 Thermodynamic analysis is planned and not yet active.
 
 
@@ -459,8 +532,10 @@ Thermodynamic analysis is planned and not yet active.
   Benchmark results folder: summary.md and the files listed in 3.5.
   GROMACS builds: ~/software/gromacs-<version>-<cpu|cuda>, with the build log
     md-dashboard-build.log.
-  Dashboard settings (chosen gmx, watched folders, benchmark thread advice): saved
-    automatically in your user settings.
+  Analysis results: <results folder>/<rmsd|rmsf|rog>-<id>/ (see section 7).
+  Step logs: logs/ in the project folder.
+  Dashboard settings (chosen gmx, watched folders, benchmark thread advice):
+    ~/.config/md-dashboard/settings.json (Windows: %APPDATA%\md-dashboard\).
 
 
 ======================================================================================
@@ -519,4 +594,8 @@ Thermodynamic analysis is planned and not yet active.
     other runs.
 
   On a cluster:
-    Tools -> Cluster job script -> Save script -> submit; resubmit to continue.
+    Tools -> Job script writer -> Save script -> submit; resubmit to continue.
+
+  Analysing a run:
+    Analysis -> Structural -> RMSD (or RMSF, Radius of gyration) -> Run -> read the
+    plot and its guide; switch type at the top and Run the next one.

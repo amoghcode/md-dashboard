@@ -1,34 +1,92 @@
-"""Regression: Universe is not a context manager; always close its reader."""
+"""Analysis input checks, progress parsing and the terminal plot."""
+import struct
 import sys
+import time
 from types import SimpleNamespace
+
 import pytest
+
 from workflow_validation import validate_analysis
 
+
+def _xtc(path, times, natoms=3):
+    """Frame headers good enough for trajectory_span (magic, natoms, step, time, then padding)."""
+    with open(path, "wb") as handle:
+        for i, t in enumerate(times):
+            handle.write(struct.pack(">iiif", 1995, natoms, i * 100, t) + b"\0" * 60)
+
+
 @pytest.mark.parametrize("empty_group", [False, True])
-def test_reader_closed_on_success_and_validation_error(tmp_path, monkeypatch, empty_group):
-    class Reader:
-        closed = False
-        def __getitem__(self, index):
-            return SimpleNamespace(time=0 if index == 0 else 100)
-        def __len__(self):
-            return 11
-        def close(self):
-            self.closed = True
-    reader = Reader()
-    universe = SimpleNamespace(
-        trajectory=reader, atoms=[1,2,3],
-        select_atoms=lambda selection: [] if empty_group else [1,2,3])
-    monkeypatch.setitem(sys.modules, "MDAnalysis", SimpleNamespace(Universe=lambda *args: universe))
-    topology=tmp_path/"run.tpr"
-    trajectory=tmp_path/"run.xtc"
+def test_validation_reads_only_the_topology(tmp_path, monkeypatch, empty_group):
+    opened = []
+    universe = SimpleNamespace(atoms=[1, 2, 3], select_atoms=lambda selection: [] if empty_group else [1, 2, 3])
+
+    def make(*args):
+        opened.append(args)
+        return universe
+
+    monkeypatch.setitem(sys.modules, "MDAnalysis", SimpleNamespace(Universe=make))
+    topology, trajectory = tmp_path / "run.tpr", tmp_path / "run.xtc"
     topology.touch()
-    trajectory.touch()
-    request=dict(topology=str(topology),trajectory=str(trajectory),group="System",begin="0",end="-1")
+    _xtc(trajectory, [0.0, 10.0, 20.0, 100.0])
+    request = dict(topology=str(topology), trajectory=str(trajectory), group="System", begin="0", end="-1")
     if empty_group:
-        with pytest.raises(ValueError,match="empty"):
+        with pytest.raises(ValueError, match="empty"):
             validate_analysis(request)
     else:
-        result=validate_analysis(request)
-        assert result["last_ns"] == .1
-        assert result["frames"] == 11
-    assert reader.closed
+        result = validate_analysis(request)
+        assert result["last_ns"] == pytest.approx(0.1) and result["frames"] == 11
+    assert opened == [(str(topology),)]  # never the (possibly huge) trajectory
+
+
+def test_validation_survives_an_unreadable_topology(tmp_path, monkeypatch):
+    def broken(*args):
+        raise ValueError("unsupported tpx version")
+
+    monkeypatch.setitem(sys.modules, "MDAnalysis", SimpleNamespace(Universe=broken))
+    (tmp_path / "a.tpr").touch()
+    _xtc(tmp_path / "a.xtc", [0.0, 1.0])
+    result = validate_analysis(dict(topology=str(tmp_path / "a.tpr"), trajectory=str(tmp_path / "a.xtc"),
+                                    group="Backbone", begin="0", end="-1"))
+    assert any("pre-check skipped" in w for w in result["warnings"])
+
+
+def test_window_outside_the_trajectory_is_rejected(tmp_path):
+    (tmp_path / "a.tpr").touch()
+    _xtc(tmp_path / "a.xtc", [0.0, 1000.0])
+    with pytest.raises(ValueError, match="no overlap"):
+        validate_analysis(dict(topology=str(tmp_path / "a.tpr"), trajectory=str(tmp_path / "a.xtc"),
+                               group="Backbone", begin="5", end="-1"))
+
+
+def test_progress_follows_gmx_frames_and_window():
+    from workflow_ui import RunProgress, _next_print
+    tracker = RunProgress("RMSD", 470, 490)
+    tracker.feed('[span] {"first_ps": 467469.0, "last_ps": 500000.0, "dt_ps": 1.0, "frames": 32532}\n'
+                 "[phase] Running gmx\n[RMSD] Executing: gmx rms -s a.tpr -f a.xtc -tu ns -b 470 -e 490\n")
+    assert tracker.phase == "Running gmx" and tracker.unit_ps == 1000.0
+    lines = tracker.feed("\rReading frame       0 time  470.000   \rReading frame    5000 time  475.000   ")
+    assert lines == []  # frame lines feed the bar, not the log
+    fraction, detail = tracker.display()
+    assert fraction == pytest.approx(5001 / 20001, rel=1e-3) and "of 20,001 frames" in detail
+    assert [_next_print(f) for f in (5, 20, 150, 200, 5000)] == [6, 30, 160, 300, 6000]
+
+
+def test_failure_message_names_the_gmx_error_and_a_hint():
+    from workflow_ui import RunProgress
+    tracker = RunProgress("RMSD", 0, -1)
+    tracker.feed("Fatal error:\nThere are inconsistent shifts over periodic boundaries in a molecule type\n\n")
+    message = tracker.failure(1)
+    assert "inconsistent shifts" in message and "untick" in message
+
+
+def test_chart_and_guide_render():
+    from workflow_ui import braille_chart, explain, running_mean
+    xs = [i / 10 for i in range(200)]
+    ys = [0.1 + 0.1 * (1 - 0.9 ** i) for i in range(200)]
+    chart = braille_chart(xs, ys, 80, 15, smooth=running_mean(ys, 9), cursor=50)
+    assert len(chart.plain.splitlines()) == 15 and any("⠀" < ch <= "⣿" for ch in chart.plain)
+    guide = explain("RMSD", {"xs": xs, "ys": ys, "xlabel": "Time (ns)"}).plain
+    assert "levelled off" in guide and "Last quarter" in guide
+    rmsf = explain("RMSF", {"xs": list(range(1, 31)), "ys": [0.1] * 29 + [0.5], "xlabel": "Residue"}).plain
+    assert "Most mobile residues: 30 (0.500)" in rmsf

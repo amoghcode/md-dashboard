@@ -13,18 +13,15 @@ MAX_RELIABILITY_WINDOWS = 20
 
 
 def _execute_rmsf(cmd: List[str], group_input: str) -> None:
-    """Run one gmx rmsf command (group answered on stdin). Raises like the original inline code."""
+    """Run one gmx rmsf command (group answered on stdin). gmx's stderr, with its frame progress, goes
+    straight to the log like the other analyses."""
+    print(f"[RMSF] Executing: {' '.join(cmd)}", flush=True)
     try:
-        process = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True
-        )
+        process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True)
         stdout, stderr = process.communicate(input=group_input)
         if process.returncode != 0:
-            raise RuntimeError(f"gmx rmsf execution FAILED:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+            raise RuntimeError(f"gmx rmsf execution FAILED (exit code {process.returncode}; gmx's message is in "
+                               f"the log above):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr or ''}")
     except FileNotFoundError:
         error_msg = "GROMACS binary 'gmx' not found on PATH for gmx rmsf."
         print(f"[RMSF] ERROR: {error_msg}")
@@ -95,7 +92,7 @@ def _rmsf_window_reliability(tpr_file: str, traj_file: str, index_file: Optional
         cmd.extend(time_args(w, "ps"))
         runs.append({"label": labels[i], "begin": b, "end": e, "unit": "ns", "xvg": path,
                      "gmx_command": list(cmd)})
-        print(f"[RMSF] Reliability window {i + 1}/{len(plan)} ({labels[i]})...")
+        print(f"[pass] Reliability window {i + 1}/{len(plan)} ({labels[i]})", flush=True)
         try:
             _execute_rmsf(cmd, group_input)
         except (RuntimeError, FileNotFoundError) as exc:

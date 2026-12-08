@@ -27,24 +27,34 @@ def main():
         subprocess.run(gmx_command()+["mdrun","-deffnm","npt_prod","-s","npt_prod.tpr","-cpi","npt_prod.cpt","-append"],check=True)
         return
     if request["mode"] != "Simulation":
+        print("[phase] Checking inputs", flush=True)
         from workflow_validation import validate_analysis
         validation = validate_analysis(request)
         Path("input-validation.json").write_text(json.dumps(validation, indent=2))
         print(validation, flush=True)
+        from analysis_backend.analysis_utils import trajectory_span
+        span = trajectory_span(request["trajectory"])
+        if span:  # lets the screen turn gmx's frame times into progress and time left
+            print("[span] " + json.dumps(span), flush=True)
+        print("[phase] Running gmx", flush=True)
         from analysis_backend.rmsd import run_rmsd
         from analysis_backend.rmsf import run_rmsf
         from analysis_backend.radius_of_gyration import run_gyrate
         common = dict(tpr_file=request["topology"], traj_file=request["trajectory"], index_file=request["index"] or None, b=float(request["begin"]), e=float(request["end"]), output_prefix="result")
         if request["mode"] == "RMSD":
-            result = run_rmsd(**common, fit_group=request["group"], calc_group=request["group"])
+            result = run_rmsd(**common, fit_group=request["group"], calc_group=request["group"],
+                              pbc=bool(request.get("pbc", True)))
         elif request["mode"] == "RMSF":
             result = run_rmsf(**common, selection=request["group"])
         else:
-            result = run_gyrate(**common, group=request["group"])
+            result = run_gyrate(**common, group=request["group"], pbc=bool(request.get("pbc", True)))
         Path("metadata.json").write_text(json.dumps(result.metadata, indent=2, default=str))
-        from analysis_backend.plotting import generate_plotly_html
+        print("[phase] Writing plots", flush=True)
+        from analysis_backend.plotting import generate_plotly_html, save_static_plot
         generate_plotly_html([result], output_html="plot.html")
+        save_static_plot(result, "plot.png")
         print(result.statistics, flush=True)
+        print("[phase] Done", flush=True)
         return
     source = Path(request["source"]).expanduser().resolve()
     for name in ("box_mixed.gro","system.top","em.mdp","npt_eq.mdp","npt_prod.mdp"):
