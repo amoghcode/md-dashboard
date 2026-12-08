@@ -168,6 +168,7 @@ class GromacsPrepPane(Horizontal):
                     yield RadioButton("Protein structure (PDB → pdb2gmx)", id="prep-mode-pdb", value=True)
                     yield RadioButton("Prepared system (structure + topology)", id="prep-mode-prepared")
                     yield RadioButton("Ready-made system folder (CHARMM-GUI: CHARMM36 or Amber)", id="prep-mode-ready")
+                yield Static("", id="prep-mode-hint", classes="status-line")
                 with Vertical(id="prep-ready-fields"):
                     yield Static("Input folder: a CHARMM-GUI download (or its gromacs/ folder), or a folder with "
                                  "box_mixed.gro, system.top, em/npt_eq/npt_prod.mdp. It is copied into the project "
@@ -554,7 +555,16 @@ class GromacsPrepPane(Horizontal):
     def _set_stage(self) -> None:
         """Unlock the cards in order: folder → input files → settings (only once the project exists)."""
         project, folder_open = self.project, bool(self.workdir or self.project)
-        self.query_one("#prep-card-files").disabled = not folder_open
+        # What to start from can be chosen at any time; the file fields wait for a project folder.
+        card = self.query_one("#prep-card-files")
+        card.disabled = False
+        for child in card.children:
+            if child.id not in ("prep-mode", "prep-mode-hint"):
+                child.disabled = not folder_open
+        hint = ("Fixed for this project. To start from something else, Close it or Start over (card 1)."
+                if project else "" if folder_open else
+                "Choose what you start from, then create or open a project folder (card 1) to add the files.")
+        self.query_one("#prep-mode-hint", Static).update(Text(hint, style="dim"))
         self.query_one("#prep-setup", Button).disabled = not self.workdir or bool(project)
         for card in ("#prep-card-ff", "#prep-card-solvent", "#prep-card-params", "#prep-card-save"):
             self.query_one(card).disabled = not project
