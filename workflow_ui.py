@@ -88,9 +88,7 @@ class WorkflowScreen(Screen):
                 command_tokens = []
             # Keep another install's GMXRC (LD_LIBRARY_PATH, GMXDATA) away from this gmx.
             env = dict(gromacs_environment(command_tokens), MD_GMX_COMMAND=self.command)
-            old = os.environ.get("MD_GMX_COMMAND")
             # Validate without changing process-wide environment.
-            import shlex
             tokens = shlex.split(self.command)
             if not tokens:
                 raise ValueError("Choose a GROMACS command.")

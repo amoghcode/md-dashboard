@@ -121,17 +121,31 @@ class Settings:
         return extra + [(self.salt, float(self.concentration))]
 
 
-def thread_flags(threads: str) -> str:
+def _copy(source: Path, target: Path) -> None:
+    """copy2 that does nothing when the file is already in place (e.g. picked from the project folder)."""
+    if source.resolve() != target.resolve():
+        shutil.copy2(source, target)
+
+
+def thread_flags(threads: str, mpi: bool = False, pme_gpu: bool = False) -> str:
     """mdrun options for a CPU-threads setting: auto (mdrun decides), N (one rank, N OpenMP threads) or
-    RxT (R thread-MPI ranks with T threads each)."""
-    text = (threads or "auto").strip().lower().replace("×", "x")
+    RxT (R thread-MPI ranks with T threads each). An MPI build (gmx_mpi) takes its ranks from mpirun, so
+    only -ntomp is set; PME on the GPU with several ranks needs one separate PME rank (-npme 1)."""
+    text = str(threads if threads is not None else "auto").strip().lower().replace("×", "x") or "auto"
     if text == "auto":
         return ""
     match = re.fullmatch(r"(?:(\d+)x)?(\d+)", text)
     if not match or int(match.group(2)) < 1 or (match.group(1) and int(match.group(1)) < 1):
         raise ValueError(f"CPU threads '{threads}': use auto, a number (8) or ranks x threads (2x8).")
-    ranks = int(match.group(1) or 1)
-    return f" -ntmpi {ranks} -ntomp {int(match.group(2))} -pin on"
+    ranks, per_rank = int(match.group(1) or 1), int(match.group(2))
+    if ranks * per_rank > 4 * (os.cpu_count() or 1):
+        raise ValueError(f"CPU threads '{threads}': {ranks * per_rank} threads is far more than this machine's "
+                         f"{os.cpu_count()} CPUs.")
+    if mpi:
+        if ranks > 1:
+            raise ValueError("CPU threads: with an MPI build (gmx_mpi) set ranks with mpirun; give one number here.")
+        return f" -ntomp {per_rank} -pin on"
+    return f" -ntmpi {ranks} -ntomp {per_rank}" + (" -npme 1" if ranks > 1 and pme_gpu else "") + " -pin on"
 
 
 def forcefield_family(name: str) -> str:
@@ -321,7 +335,7 @@ def copy_includes(topology: Path, destination: Path) -> list[str]:
             target = destination / relative
             if candidate not in seen:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(candidate, target)
+                _copy(candidate, target)
                 copied.append(str(relative))
                 queue.append(candidate)
     return copied
@@ -998,9 +1012,12 @@ class Project:
         structure = Path(settings.structure).expanduser()
         if not structure.is_file():
             raise ValueError(f"Structure file not found: {structure}")
+        for old in self.root.glob("input.*"):  # left by an earlier set-up of this folder (Start over)
+            if old.resolve() != structure.resolve():
+                old.unlink()
         if settings.mode == "pdb":
             target = self.root / f"input{structure.suffix.lower()}"
-            shutil.copy2(structure, target)
+            _copy(structure, target)
             done.append(f"Copied {structure.name} → {target.name}")
         else:
             topology = Path(settings.topology).expanduser()
@@ -1014,9 +1031,9 @@ class Project:
                 target = self.root / f"input{structure.suffix.lower()}"
             else:
                 raise ValueError("Starting after the Box step needs a .gro structure (with its box vectors).")
-            shutil.copy2(structure, target)
+            _copy(structure, target)
             done.append(f"Copied {structure.name} → {target.name}")
-            shutil.copy2(topology, self.root / "topol.top")
+            _copy(topology, self.root / "topol.top")
             done.append(f"Copied {topology.name} → topol.top")
             copied = copy_includes(topology, self.root)
             if copied:
@@ -1175,6 +1192,11 @@ class Project:
         return (self.step_by_key[key].mdrun and self.records[key].status == "stopped"
                 and (self.root / f"{key}.cpt").exists() and (self.root / f"{key}.tpr").exists())
 
+    def _input_file(self) -> Path | None:
+        """The structure copied in by create(); the newest input.* if several are left from older set-ups."""
+        found = sorted(self.root.glob("input.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        return found[0] if found else None
+
     # -- scripts
     def commands(self, key: str, gmx: Sequence[str], data_top: Path | None, resume: bool = False) -> list[str]:
         s = self.settings
@@ -1182,19 +1204,21 @@ class Project:
         maxwarn = f" -maxwarn {int(s.maxwarn)}" if s.maxwarn else ""
         gpu = {"auto": "", "cpu": " -nb cpu -pme cpu -bonded cpu",
                "gpu": " -nb gpu -pme gpu -bonded gpu"}.get(s.device, "")
-        cpu_threads = thread_flags(s.threads)
+        mpi = any(Path(part).name.endswith("_mpi") for part in gmx[:1])
+        cpu_threads = thread_flags(s.threads, mpi=mpi, pme_gpu=s.device == "gpu")
         if s.mode == "readymade":
             return self._ready_made_commands(key, g, maxwarn, gpu, resume, cpu_threads)
         if key == "topology":
-            source = next(self.root.glob("input.*"), None)
+            source = self._input_file()
             if not source:
                 raise ValueError("No input structure in the project; set up the project again.")
             ignh = " -ignh" if s.ignh else ""
             return [f"{g} pdb2gmx -f {shlex.quote(source.name)} -o processed.gro -p topol.top -i posre.itp "
                     f"-ff {shlex.quote(s.forcefield)} -water {shlex.quote(s.water)}{ignh}"]
         if key == "box":
-            source = "processed.gro" if (self.root / "processed.gro").exists() else \
-                next((p.name for p in self.root.glob("input.*")), "processed.gro")
+            # a prepared system starting at Box uses its own input; otherwise pdb2gmx's output
+            given = self._input_file() if s.mode == "prepared" and s.start_at == "box" else None
+            source = given.name if given else "processed.gro"
             return [f"{g} editconf -f {shlex.quote(source)} -o newbox.gro -c "
                     f"-d {s.box_distance:g} -bt {shlex.quote(s.box_type)}"]
         if key == "solvate":

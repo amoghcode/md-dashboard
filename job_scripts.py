@@ -47,18 +47,54 @@ class JobSpec:
         return self.nodes * self.ranks_per_node
 
 
-def walltime_hours(walltime: str) -> float:
-    """HH:MM:SS, HH:MM or D-HH:MM:SS -> hours."""
-    match = re.fullmatch(r"(?:(\d+)-)?(\d+):(\d{1,2})(?::(\d{1,2}))?", walltime.strip())
+MIN_WALLTIME_S = 10 * 60  # mdrun needs a few minutes to stop and write its checkpoint before the limit
+
+
+def walltime_seconds(walltime: str) -> int:
+    """HH:MM:SS or D-HH:MM:SS -> seconds. HH:MM is refused: schedulers read two fields as MM:SS."""
+    text = walltime.strip()
+    match = re.fullmatch(r"(?:(\d+)-)?(\d+):(\d{2}):(\d{2})", text)
     if not match:
-        raise ValueError(f"Walltime '{walltime}' should look like 24:00:00 (or 2-00:00:00).")
+        hint = " (two fields mean minutes:seconds to the schedulers)" if re.fullmatch(r"\d+:\d{2}", text) else ""
+        raise ValueError(f"Walltime '{walltime}' should be HH:MM:SS, e.g. 24:00:00 or 2-00:00:00{hint}.")
     days, hours, minutes, seconds = (int(g) if g else 0 for g in match.groups())
-    return days * 24 + hours + minutes / 60 + seconds / 3600
+    if minutes > 59 or seconds > 59:
+        raise ValueError(f"Walltime '{walltime}': minutes and seconds must be below 60.")
+    total = ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+    if total < MIN_WALLTIME_S:
+        raise ValueError("Walltime must be at least 0:10:00, so mdrun can checkpoint before the limit.")
+    return total
+
+
+def walltime_hours(walltime: str) -> float:
+    return walltime_seconds(walltime) / 3600
+
+
+def _hms(walltime: str) -> str:
+    """HH:MM:SS with hours above 24 when needed (PBS, SGE)."""
+    total = walltime_seconds(walltime)
+    return f"{total // 3600}:{total % 3600 // 60:02d}:{total % 60:02d}"
+
+
+def _slurm_walltime(walltime: str) -> str:
+    total = walltime_seconds(walltime)
+    days, rest = divmod(total, 86400)
+    hms = f"{rest // 3600:02d}:{rest % 3600 // 60:02d}:{rest % 60:02d}"
+    return f"{days}-{hms}" if days else hms
 
 
 def _lsf_walltime(walltime: str) -> str:
-    hours = walltime_hours(walltime)
-    return f"{int(hours)}:{int(round((hours - int(hours)) * 60)):02d}"
+    total = walltime_seconds(walltime) // 60  # whole minutes, rounded down
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def _sge_memory_per_slot(memory: str, slots: int) -> str:
+    """SGE's h_vmem is per slot; the field is the total for the job."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([GgMm])", memory)
+    if not match or slots <= 1:
+        return memory
+    megabytes = float(match.group(1)) * (1024 if match.group(2).lower() == "g" else 1)
+    return f"{max(1, int(megabytes // slots))}M"
 
 
 def _validate(spec: JobSpec) -> None:
@@ -74,7 +110,20 @@ def _validate(spec: JobSpec) -> None:
             raise ValueError(f"{label} must be at least 1.")
     if spec.gpus_per_node < 0:
         raise ValueError("GPUs per node cannot be negative.")
-    walltime_hours(spec.walltime)
+    walltime_seconds(spec.walltime)
+    for label, value in (("Queue / partition", spec.queue), ("Account / project", spec.account),
+                         ("Email", spec.email), ("Memory", spec.memory)):
+        if value and re.search(r"\s", value):
+            raise ValueError(f"{label}: no spaces.")
+    if spec.nodes > 1 and not spec.gmx.endswith("_mpi"):
+        raise ValueError("Several nodes need an MPI build of GROMACS (usually gmx_mpi); thread-MPI gmx runs on "
+                         "one node only.")
+    if spec.grompp:
+        for label, value in (("MDP file", spec.mdp), ("Coordinates", spec.coordinates), ("Topology", spec.topology)):
+            if not value.strip():
+                raise ValueError(f"Build the .tpr: {label} is empty.")
+        if spec.maxwarn < 0:
+            raise ValueError("Max warnings cannot be negative.")
 
 
 def directives(spec: JobSpec) -> list[str]:
@@ -95,7 +144,7 @@ def directives(spec: JobSpec) -> list[str]:
             add(f"--gres=gpu:{s.gpus_per_node}")
         if s.memory:
             add(f"--mem={s.memory}")
-        add(f"--time={s.walltime}")
+        add(f"--time={_slurm_walltime(s.walltime)}")
         add("--output=%x-%j.out")
         if s.email:
             add(f"--mail-user={s.email}")
@@ -119,7 +168,7 @@ def directives(spec: JobSpec) -> list[str]:
             add(f"-l nodes={s.nodes}:ppn={cores}" + (f":gpus={s.gpus_per_node}" if s.gpus_per_node else ""))
             if s.memory:
                 add(f"-l mem={s.memory}")
-        add(f"-l walltime={s.walltime}")
+        add(f"-l walltime={_hms(s.walltime)}")
         add("-j oe")
         if s.email:
             add(f"-M {s.email}")
@@ -135,11 +184,11 @@ def directives(spec: JobSpec) -> list[str]:
         if s.account:
             add(f"-P {s.account}")
         add(f"-pe {s.sge_pe} {s.nodes * cores}")
-        add(f"-l h_rt={s.walltime}")
+        add(f"-l h_rt={_hms(s.walltime)}")
         if s.gpus_per_node:
             add(f"-l gpu={s.gpus_per_node}")
         if s.memory:
-            add(f"-l h_vmem={s.memory}")
+            add(f"-l h_vmem={_sge_memory_per_slot(s.memory, s.nodes * cores)}")  # per slot
         if s.email:
             add(f"-M {s.email}")
             add("-m ea")
@@ -168,7 +217,7 @@ def directives(spec: JobSpec) -> list[str]:
 def mdrun_command(spec: JobSpec) -> str:
     """mdrun with checkpoint restart (-cpi) and -maxh so it checkpoints before the walltime ends."""
     s = spec
-    maxh = max(0.05, walltime_hours(s.walltime) * 0.95 - 0.05)
+    maxh = walltime_hours(s.walltime) * 0.95 - 0.05  # at least 0.1 h: walltime is at least 10 min
     gmx = '"$GMX"'
     mpi_build = s.gmx.endswith("_mpi") or s.nodes > 1
     launcher = {"slurm": "srun ", "pbspro": "mpirun -np $NRANKS ", "torque": "mpirun -np $NRANKS ",
@@ -195,7 +244,10 @@ def render(spec: JobSpec) -> str:
            "set -euo pipefail", f"cd {workdir[s.scheduler]}", ""]
     if s.setup.strip():
         out += ["# Environment", *s.setup.strip().splitlines(), ""]
-    out += [f"GMX={q(s.gmx)}", f"export OMP_NUM_THREADS={s.threads_per_rank}", f"NRANKS={s.ranks}", ""]
+    out += [f"GMX={q(s.gmx)}", f"export OMP_NUM_THREADS={s.threads_per_rank}", f"NRANKS={s.ranks}"]
+    if s.scheduler == "slurm":  # newer SLURM does not pass --cpus-per-task to srun steps by itself
+        out.append("export SRUN_CPUS_PER_TASK=${SLURM_CPUS_PER_TASK:-$OMP_NUM_THREADS}")
+    out.append("")
     if s.grompp:
         grompp = (f'"$GMX" grompp -f {q(s.mdp)} -c {q(s.coordinates)} -p {q(s.topology)} '
                   f"-o {s.deffnm}.tpr")

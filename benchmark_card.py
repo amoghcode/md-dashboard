@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from functools import lru_cache
 import os
 import shlex
@@ -48,6 +49,7 @@ class BenchmarkCard(Vertical):
         self.log_offset = 0
         self.out: Path | None = None
         self.recommended: dict = {}
+        self.log_rest, self.stopped = b"", False
 
     def compose(self) -> ComposeResult:
         yield Static("How fast does GROMACS run here, on the CPU and on the GPU? Short runs of standard systems, "
@@ -67,7 +69,8 @@ class BenchmarkCard(Vertical):
                 yield Checkbox(title, value=True, id=f"bench-mode-{key}")
         yield Static("CPU threads", classes="field-label")
         yield Checkbox(f"Find the best number of CPU threads: try "
-                       f"{', '.join(map(str, bm.thread_ladder(os.cpu_count() or 1, _physical_cores())))}",
+                       f"{', '.join(map(str, bm.thread_ladder(os.cpu_count() or 1, _physical_cores())))} "
+                       "(from 2 when PME runs on the CPU)",
                        value=True, id="bench-scan")
         yield Checkbox("CPU only: also split all threads into thread-MPI ranks ("
                        + ", ".join(f"{r}×{(os.cpu_count() or 1) // r}" for r in bm.rank_splits(os.cpu_count() or 1))
@@ -129,7 +132,7 @@ class BenchmarkCard(Vertical):
         modes = [key for key in bm.MODES if self.query_one(f"#bench-mode-{key}", Checkbox).value]
         own = self.query_one("#bench-tpr", Input).value.strip()
         if own:
-            own_path = pp.user_path(own)
+            own_path = pp.user_path(own).expanduser().resolve()
             if own_path.suffix != ".tpr" or not own_path.is_file():
                 raise ValueError(f"Your system: {own_path} is not a .tpr file.")
         if not systems and not own:
@@ -153,20 +156,24 @@ class BenchmarkCard(Vertical):
             repeats = int(self.query_one("#bench-repeats", Input).value)
             minutes = float(self.query_one("#bench-sustained", Input).value or 0)
             cool = float(self.query_one("#bench-cooldown", Input).value or 0)
+            if not (math.isfinite(minutes) and math.isfinite(cool)):
+                raise ValueError
         except ValueError:
-            raise ValueError("Repeats and Sustained min: enter numbers, e.g. 3 and 10.") from None
-        if not 1 <= repeats <= 10 or not 0 <= minutes <= 240:
-            raise ValueError("Repeats: 1-10. Sustained min: 0-240.")
-        if minutes and threads == "auto":
-            raise ValueError("The sustained run uses the best set-up from a thread scan: tick the scan.")
+            raise ValueError("Repeats, Sustained min and Cool-down: enter numbers, e.g. 3, 10 and 65.") from None
+        if not 1 <= repeats <= 10 or not 0 <= minutes <= 240 or not 0 <= cool <= 100:
+            raise ValueError("Repeats: 1-10. Sustained min: 0-240. Cool-down °C: 0 (off) to 100.")
+        compared = threads == "scan" or len(threads.split(",")) > 1 or self.query_one("#bench-rankscan", Checkbox).value
+        if minutes and (threads == "auto" or not compared):
+            raise ValueError("The sustained run uses the best set-up from a comparison: tick the thread scan "
+                             "(or give several thread counts).")
         out = self.query_one("#bench-out", Input).value.strip()
         if not out:
             raise ValueError("Choose a results folder.")
-        args = ["--gmx", " ".join(self._gmx()), "--out", str(pp.user_path(out))]
+        args = ["--gmx", shlex.join(self._gmx()), "--out", str(pp.user_path(out).expanduser().resolve())]
         if systems:
             args += ["--systems", ",".join(systems)]
         if own:
-            args += ["--tpr", str(own_path)]
+            args += ["--tpr", f"own={own_path}"]
         args += ["--modes", ",".join(modes), "--threads", threads, "--steps", str(steps), "--repeats", str(repeats)]
         if minutes:
             args += ["--sustained", f"{minutes:g}"]
@@ -230,7 +237,7 @@ class BenchmarkCard(Vertical):
         with open(log_path, "w") as log:
             self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=out,
                                             start_new_session=True)
-        self.out, self.log_offset = out, 0
+        self.out, self.log_offset, self.log_rest, self.stopped = out, 0, b"", False
         self.query_one("#bench-log", RichLog).clear()
         self.query_one("#bench-log").display = True
         self.query_one("#bench-results", Static).update("")
@@ -241,6 +248,7 @@ class BenchmarkCard(Vertical):
     def _stop(self) -> None:
         if self.process and self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGTERM)  # mdrun stops cleanly; remaining runs are skipped
+            self.stopped = True
             self.query_one("#bench-status", Static).update(Text("Stopping…", style="yellow"))
 
     def _poll(self) -> None:
@@ -254,22 +262,36 @@ class BenchmarkCard(Vertical):
         if size > self.log_offset:
             with open(log_path, "rb") as handle:
                 handle.seek(self.log_offset)
-                chunk = handle.read(size - self.log_offset).decode(errors="replace")
+                data = self.log_rest + handle.read(size - self.log_offset)
             self.log_offset = size
-            self.query_one("#bench-log", RichLog).write(chunk.rstrip("\n"))
+            # write whole lines only, so multi-byte characters and lines are never split between polls
+            complete, _, self.log_rest = data.rpartition(b"\n")
+            if complete:
+                self.query_one("#bench-log", RichLog).write(complete.decode(errors="replace"))
         if self.process and self.process.poll() is not None:
             code = self.process.returncode
             self.process = None
             self.query_one("#bench-run", Button).disabled = False
             self.query_one("#bench-stop", Button).disabled = True
+            if self.log_rest:
+                self.query_one("#bench-log", RichLog).write(self.log_rest.decode(errors="replace"))
+                self.log_rest = b""
+            label, style = (("Stopped; results so far are kept. ", "yellow") if self.stopped or code == 3 else
+                            ("Finished. ", "green") if code == 0 else (f"Ended (exit {code}); see the log. ", "red"))
             self.query_one("#bench-status", Static).update(
-                Text("Finished. " if code == 0 else f"Ended (exit {code}); see the log. ",
-                     style="green" if code == 0 else "red")
+                Text(label, style=style)
                 + Text(f"Files in {self.out}: summary.md, results.csv, results.png", style="dim"))
             self._show_results()
 
     def _show_results(self) -> None:
-        out = self.out or pp.user_path(self.query_one("#bench-out", Input).value or ".")
+        try:
+            self._render_results()
+        except (OSError, ValueError, KeyError, TypeError) as error:  # a file being rewritten by the run
+            self.query_one("#bench-results", Static).update(
+                Text(f"Results are being written; try Show results again in a moment ({error}).", style="dim"))
+
+    def _render_results(self) -> None:
+        out = self.out or pp.user_path(self.query_one("#bench-out", Input).value or ".").expanduser().resolve()
         widget = self.query_one("#bench-results", Static)
         path = out / "results.csv"
         if not path.is_file():

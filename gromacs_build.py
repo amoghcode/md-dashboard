@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tarfile
 import threading
@@ -118,7 +119,7 @@ def fetch_release(version: str = "current", timeout: float = 15) -> tuple[Releas
     url = DOWNLOAD_PAGE.format(version=version)
     try:
         release = parse_download_page(_fetch(url, timeout), url)
-    except OSError as error:
+    except Exception as error:  # noqa: BLE001 - any network failure (incl. http.client errors) has a fallback
         if version in ("current", PINNED_RELEASE[0]):
             pinned = Release(PINNED_RELEASE[0], ARCHIVE_URL.format(version=PINNED_RELEASE[0]),
                              PINNED_RELEASE[1], "built-in checksum (offline fallback)")
@@ -135,7 +136,7 @@ def fetch_release_versions(timeout: float = 15) -> list[str]:
     """Newest patch release of each recent series, e.g. ['2026.4', '2025.5', '2024.6']."""
     try:
         versions = parse_release_listing(_fetch(RELEASE_LISTING, timeout))
-    except OSError:
+    except Exception:  # noqa: BLE001 - offline or a broken page: just no list
         return []
     newest_per_series: dict[str, str] = {}
     for version in versions:
@@ -390,7 +391,10 @@ class GromacsBuilder:
         self._cancel.set()
         process = self._process
         if process and process.poll() is None:
-            process.terminate()
+            try:  # the whole group: make and the compilers it started, not only cmake
+                os.killpg(process.pid, signal.SIGTERM)
+            except (OSError, ProcessLookupError):
+                process.terminate()
 
     def _emit(self, line: str) -> None:
         if self._log_file:
@@ -414,7 +418,10 @@ class GromacsBuilder:
             return False, f"Build failed: {error} Full log: {self.log_path}", None
         finally:
             self._log_file = None
-        shutil.copy2(self.log_path, self.plan.prefix / "md-dashboard-build.log")
+        try:
+            shutil.copy2(self.log_path, self.plan.prefix / "md-dashboard-build.log")
+        except OSError:
+            pass  # the install itself succeeded; the log stays in the build folder
         shutil.rmtree(self.workdir, ignore_errors=True)
         return True, f"GROMACS {self.plan.release.version} installed at {self.plan.prefix}.", gmx
 
@@ -513,7 +520,8 @@ class GromacsBuilder:
         self._emit("$ " + shlex.join(command))
         env = {**os.environ, "LC_ALL": "C"}
         self._process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         text=True, errors="replace", bufsize=1, env=env)
+                                         text=True, errors="replace", bufsize=1, env=env,
+                                         start_new_session=True)
         assert self._process.stdout is not None
         for line in self._process.stdout:
             line = line.rstrip()

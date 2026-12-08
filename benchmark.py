@@ -21,6 +21,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -43,7 +44,7 @@ class System:
     tpr: str = ""
 
 
-SYSTEMS = {
+SYSTEMS: dict = {
     "water-24k": System("water-24k", "Water box, ~24k atoms (built locally)", "water", edge_nm=6.24),
     "water-96k": System("water-96k", "Water box, ~96k atoms (built locally)", "water", edge_nm=9.90),
     "water-384k": System("water-384k", "Water box, ~384k atoms (built locally)", "water", edge_nm=15.7),
@@ -52,6 +53,7 @@ SYSTEMS = {
     "benchRIB": System("benchRIB", "MPI-NAT benchRIB: ribosome, 2M atoms (download, large)", "download",
                        url="https://www.mpinat.mpg.de/benchRIB", tpr="benchRIB.tpr"),
 }
+BUILTIN_SYSTEMS = frozenset(SYSTEMS)
 MODES = {
     "cpu": ("CPU only", ["-nb", "cpu", "-pme", "cpu", "-bonded", "cpu", "-update", "cpu"]),
     "gpu-nb": ("GPU non-bonded, CPU PME", ["-nb", "gpu", "-pme", "cpu", "-bonded", "cpu", "-update", "cpu"]),
@@ -346,6 +348,9 @@ def run_one(result: Result, tpr: Path, runs: Path, gmx: list[str], env: dict[str
             [(nsteps, True), (nsteps, False)]
     for steps, tune in attempts:
         command = mdrun_command(gmx, tpr, "bench", result.mode, result.threads, steps, tune, result.ranks)
+        for old in folder.glob("*bench*"):
+            if old.name.startswith("#") or old.name == "bench.log":
+                old.unlink(missing_ok=True)  # GROMACS keeps #bench.log.N# backups and refuses at 99
         (folder / "command.txt").write_text(" ".join(command) + "\n")
         start = time.time()
         watch = GpuWatch()
@@ -382,7 +387,9 @@ def run_one(result: Result, tpr: Path, runs: Path, gmx: list[str], env: dict[str
         error = re.search(r"(?:Fatal error|Inconsistency in user input):\s*\n(.+?)(?:\n\n|For more information)",
                           output, re.S)
         result.status = "failed"
-        result.note = " ".join((error.group(1) if error else output.strip().splitlines()[-1]).split())[:240]
+        lines = output.strip().splitlines()
+        reason = error.group(1) if error else (lines[-1] if lines else f"mdrun exited with code {proc.returncode}")
+        result.note = " ".join(reason.split())[:240]
         return tune
     result.status, result.note = "failed", "PME tuning did not settle; try more steps"
     return False
@@ -391,8 +398,11 @@ def run_one(result: Result, tpr: Path, runs: Path, gmx: list[str], env: dict[str
 def finalise(result: Result, samples: list[Result]) -> None:
     """Fold the repeats of one set-up into `result`: ns/day is their mean, sd their spread."""
     last = samples[-1]
-    for key in ("atoms", "nsteps", "hours_per_ns", "matom_steps_per_s", "note", "status"):
+    for key in ("atoms", "nsteps", "note", "status"):
         setattr(result, key, getattr(last, key))
+    for key in ("hours_per_ns", "matom_steps_per_s"):
+        values = [getattr(t, key) for t in samples if getattr(t, key) is not None]
+        setattr(result, key, round(sum(values) / len(values), 3) if values else None)
     states = list(dict.fromkeys(t.power for t in samples if t.power))
     result.power = "/".join(states)
     speeds = [t.ns_per_day for t in samples]
@@ -401,7 +411,8 @@ def finalise(result: Result, samples: list[Result]) -> None:
     result.repeats = len(speeds)
     result.samples = ";".join(f"{v:g}" for v in speeds)
     result.sd = round((sum((v - mean) ** 2 for v in speeds) / (len(speeds) - 1)) ** 0.5, 3) if len(speeds) > 1 else None
-    result.ms_per_step = round(sum(t.ms_per_step or 0 for t in samples) / len(samples), 4)
+    steps_ms = [t.ms_per_step for t in samples if t.ms_per_step]
+    result.ms_per_step = round(sum(steps_ms) / len(steps_ms), 4) if steps_ms else None
     result.wall_s = round(sum(t.wall_s or 0 for t in samples), 1)
     for key in ("gpu_temp_c", "gpu_clock_mhz"):
         values = [getattr(t, key) for t in samples if getattr(t, key) is not None]
@@ -465,7 +476,7 @@ def gpu_sample() -> dict:
 
 
 def sustained(result: Result, tpr: Path, out: Path, gmx: list[str], env: dict[str, str], minutes: float,
-              interval: float = 30.0) -> dict:
+              interval: float = 30.0, stop: dict | None = None) -> dict:
     """Run the chosen set-up for `minutes` and record speed, GPU temperature and clock every `interval` s.
     A laptop that heats up and lowers its clocks shows a falling speed here that a short run cannot."""
     folder = out / "sustained"
@@ -502,6 +513,10 @@ def sustained(result: Result, tpr: Path, out: Path, gmx: list[str], env: dict[st
     tick = start
     while proc.poll() is None:
         time.sleep(1)
+        if stop and stop.get("now"):
+            proc.terminate()  # mdrun stops cleanly on TERM
+            proc.wait(timeout=60)
+            break
         now = time.time()
         if now - tick < interval:
             continue
@@ -521,6 +536,8 @@ def sustained(result: Result, tpr: Path, out: Path, gmx: list[str], env: dict[st
             + (f" · GPU {point['gpu_temp_c']:.0f} °C, {point['gpu_sm_clock_mhz']:.0f} MHz, "
                f"{point['gpu_power_w']:.0f} W" if "gpu_temp_c" in point else ""))
     reader.join(timeout=5)
+    if proc.returncode not in (0, None, -15) and not (stop and stop.get("now")):
+        say(f"    the sustained mdrun ended with code {proc.returncode}; see {folder / 'sustained.log'}")
     for name in ("sustained.trr", "sustained.edr", "sustained.xtc", "sustained.cpt", "sustained_prev.cpt",
                  "sustained.gro"):
         (folder / name).unlink(missing_ok=True)
@@ -629,11 +646,13 @@ def flags_for(r: Result) -> str:
 
 def recommendation(rows: list[dict]) -> dict:
     """What GROMACS-TUI should use: for GPU runs (gpu-all, else gpu-nb) and CPU-only runs, the efficient
-    set-up measured on the largest system benchmarked."""
+    set-up measured on the user's own system (--tpr) if one was run, else on the largest system."""
     out: dict = {}
     for key, modes in (("gpu", ("gpu-all", "gpu-nb")), ("cpu", ("cpu",))):
         for mode in modes:
             candidates = [row for row in rows if row["mode"] == mode]
+            own = [row for row in candidates if SYSTEMS.get(row["system"]) and SYSTEMS[row["system"]].kind == "file"]
+            candidates = own or candidates  # the user's own system answers "what is best for my runs"
             if candidates:
                 row = max(candidates, key=lambda row: row["atoms"] or 0)
                 r = row["efficient"]
@@ -813,7 +832,7 @@ def plot(out: Path, results: list[Result]) -> None:
             label += f", {threads} threads"
         elif threads == "best":
             label += " (fastest CPU set-up)"
-        shade = 1.0 - 0.45 * sorted(thread_counts, key=str).index(threads) / max(1, len(thread_counts) - 1) \
+        shade = 1.0 - 0.45 * sorted(thread_counts, key=lambda t: (not str(t).isdigit(), int(t) if str(t).isdigit() else 0, str(t))).index(threads) / max(1, len(thread_counts) - 1) \
             if len(thread_counts) > 1 else 1.0
         bars = ax.bar(positions, values, width * 0.92, label=label, color=colour, alpha=shade)
         ax.bar_label(bars, labels=["" if v != v else f"{v:.0f}" for v in values], fontsize=8, padding=2)
@@ -880,25 +899,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true", help="run even if another mdrun is running")
     args = parser.parse_args(argv)
 
-    gmx = args.gmx.split() if args.gmx else default_gmx()
+    gmx = shlex.split(args.gmx) if args.gmx else default_gmx()
     env = gmx_environment(gmx)
     systems, steps = PRESETS[args.preset]
     systems = list(systems)
     own = []
     for item in args.tpr:
-        name, _, path = item.rpartition("=")
+        # NAME=FILE, or just FILE (a path may itself contain "=")
+        name, _, path = ("", "", item) if Path(item).expanduser().is_file() else item.rpartition("=")
         path = Path(path).expanduser().resolve()
-        name = re.sub(r"[^\w.-]", "_", name or path.stem)
         if not path.is_file():
             parser.error(f"--tpr: {path} not found")
+        base = re.sub(r"[^\w.-]", "_", name or path.stem) or "own"
+        if base in BUILTIN_SYSTEMS:
+            base = f"own-{base}"  # never replace a standard system
+        name, n = base, 2
+        while name in own or (name in SYSTEMS and SYSTEMS[name].tpr != str(path)):
+            name, n = f"{base}_{n}", n + 1
         SYSTEMS[name] = System(name, f"Your system ({path.name})", "file", tpr=str(path))
-        own.append(name)
-    preset_given = any(a == "--preset" or a.startswith("--preset=") for a in (argv or sys.argv[1:]))
+        if name not in own:
+            own.append(name)
+    given = sys.argv[1:] if argv is None else argv
+    preset_given = any(a == "--preset" or a.startswith("--preset=") for a in given)
     if own and not preset_given:
         systems = []
     if args.systems:
         systems = [s.strip() for s in args.systems.split(",") if s.strip()]
-    systems += [s for s in own if s not in systems]
+    systems = list(dict.fromkeys(systems + own))
+    if not systems:
+        parser.error("no systems to run: give --systems, --preset or --tpr")
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
     unknown = [s for s in systems if s not in SYSTEMS]
@@ -931,6 +960,8 @@ def main(argv: list[str] | None = None) -> int:
         modes = ["cpu"] + (["gpu-nb", "gpu-all"] if has_gpu else [])
     else:
         modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+        if not modes:
+            parser.error("--modes: give at least one of " + ", ".join(MODES))
         bad = [m for m in modes if m not in MODES]
         if bad:
             parser.error(f"unknown mode(s): {', '.join(bad)}")
@@ -944,6 +975,8 @@ def main(argv: list[str] | None = None) -> int:
         bad = [t for t in threads if t != "auto" and not (t.isdigit() and 0 < int(t) <= logical)]
         if bad:
             parser.error(f"thread counts must be auto or 1-{logical}: {', '.join(bad)}")
+        if "auto" in threads and len(threads) > 1:
+            parser.error("--threads: give auto, or a list of numbers, not both")
     say(f"CPU threads to try: {', '.join(threads)}" + (" (from 2 when PME runs on the CPU)" if scan else "")
         + (f"; CPU-only also as {', '.join(f'{r}×{logical // r}' for r in rank_splits(logical))} ranks×threads"
            if args.rank_scan else ""))
@@ -956,7 +989,9 @@ def main(argv: list[str] | None = None) -> int:
         results += [Result(s, SYSTEMS[s].title, "cpu", MODES["cpu"][0], str(logical), ranks=r)
                     for s in systems for r in rank_splits(logical)]
         results.sort(key=lambda r: (systems.index(r.system), modes.index(r.mode)))
-    (out / "recommended.json").unlink(missing_ok=True)  # never report a previous run's advice
+    for name in ("summary.md", "results.csv", "results.png", "threads.csv", "threads.png", "recommended.json",
+                 "sustained.json", "sustained.csv", "sustained.png"):
+        (out / name).unlink(missing_ok=True)  # never report a previous run's results as this one's
     (out / "plan.json").write_text(json.dumps({"systems": systems, "modes": modes, "threads": threads,
                                                "steps": steps, "total": len(results)}))
     stop = {"now": False}
@@ -965,6 +1000,9 @@ def main(argv: list[str] | None = None) -> int:
     tprs: dict[str, Path | None] = {}
     runnable: list[Result] = []
     for result in results:
+        if stop["now"]:
+            result.status, result.note = "skipped", "benchmark stopped"
+            continue
         if result.mode != "cpu" and not has_gpu:
             result.status, result.note = "skipped", "no usable GPU"
             continue
@@ -997,6 +1035,11 @@ def main(argv: list[str] | None = None) -> int:
             cool_down(args.cool_down, stop)
             count += 1
             eta = ""
+            # runs still to do (set-ups that failed on their first run are not repeated)
+            order = runnable[shift:] + runnable[:shift]
+            alive = sum(1 for r in runnable if not state[id(r)]["dead"])
+            left_this_round = sum(1 for r in order[order.index(result):] if not state[id(r)]["dead"])
+            total = count - 1 + left_this_round + alive * (args.repeats - round_ - 1)
             if done_times:
                 left = sum(done_times) / len(done_times) * (total - count + 1)
                 eta = f" · about {left / 60:.0f} min left" if left >= 60 else f" · about {left:.0f} s left"
@@ -1004,6 +1047,9 @@ def main(argv: list[str] | None = None) -> int:
             trial = Result(**asdict(result))
             st["tune"] = run_one(trial, tprs[result.system], out / "runs", gmx, env, st["steps"], args.timeout,
                                  f"_rep{round_ + 1}" if args.repeats > 1 else "", st["tune"])
+            if stop["now"]:
+                say("    stopped: this run is discarded (it was interrupted, so its timing is not valid)")
+                break
             if trial.wall_s:
                 done_times.append(trial.wall_s)
             gpu = (f" · GPU {trial.gpu_temp_c:.0f} °C, {trial.gpu_clock_mhz:.0f} MHz"
@@ -1018,7 +1064,7 @@ def main(argv: list[str] | None = None) -> int:
             st["steps"] = trial.nsteps
             st["samples"].append(trial)
             finalise(result, st["samples"])
-            say(f"    {trial.ns_per_day:.1f} ns/day · {trial.ms_per_step} ms/step"
+            say(f"    {trial.ns_per_day:.1f} ns/day" + (f" · {trial.ms_per_step} ms/step" if trial.ms_per_step else "")
                 + (f" · {trial.atoms:,} atoms" if trial.atoms else "") + gpu
                 + (f" · battery {trial.power.lower()}" if trial.power in LIMITED_POWER else "")
                 + (f" · {trial.note}" if trial.note else ""))
@@ -1048,14 +1094,14 @@ def main(argv: list[str] | None = None) -> int:
             if pick:
                 say(f"Sustained run: {pick.system} · {SHORT[pick.mode][0]} · CPU {cpu_label(pick)} · "
                     f"{args.sustained:g} min")
-                info_s = sustained(pick, tprs[pick.system], out, gmx, env, args.sustained)
+                info_s = sustained(pick, tprs[pick.system], out, gmx, env, args.sustained, stop=stop)
                 if "late_ns_per_day" in info_s:
                     say(f"    start {info_s['early_ns_per_day']} → end {info_s['late_ns_per_day']} ns/day "
                         f"({info_s['change_percent']:+} %)"
                         + (f"; whole run {info_s['whole_run_ns_per_day']} ns/day (mdrun)"
                            if info_s.get("whole_run_ns_per_day") else "")
                         + f"; short runs {pick.ns_per_day:.1f}")
-    elif args.sustained > 0 and not rec_file.is_file():
+    elif args.sustained > 0 and not stop["now"] and not rec_file.is_file():
         say("Sustained run skipped: it needs a thread scan (--threads scan or a list) to choose the set-up.")
 
     write_reports(out, results, machine, info, started)
@@ -1067,6 +1113,9 @@ def main(argv: list[str] | None = None) -> int:
         for key, rec in json.loads(recommended.read_text()).items():
             say(f"Recommended for {key.upper()} runs: {rec['setting']} CPU threads ({rec['ns_per_day']} ns/day on "
                 f"{rec['system']}; fastest {rec['fastest']} at {rec['fastest_ns_per_day']} ns/day)")
+    if stop["now"]:
+        say("Stopped.")
+        return 3
     return 0 if ok else 1
 
 

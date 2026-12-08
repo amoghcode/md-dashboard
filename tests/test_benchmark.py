@@ -118,7 +118,8 @@ def test_gromacs_tui_thread_flags():
     project = pp.Project.__new__(pp.Project)
     project.settings = pp.Settings(threads="2x4", device="gpu")
     project.root = project.meta = None
-    assert "-ntmpi 2 -ntomp 4 -pin on" in pp.Project.commands(project, "md", ("gmx",), None)[1]
+    assert "-ntmpi 2 -ntomp 4 -npme 1 -pin on" in pp.Project.commands(project, "md", ("gmx",), None)[1]
+    assert pp.thread_flags("8", mpi=True) == " -ntomp 8 -pin on"
 
 
 def test_repeats_own_tpr_and_sustained(tmp_path, monkeypatch):
@@ -158,3 +159,35 @@ open("sustained.log", "w").write("Performance:       57.000        0.42\\\\n")
     speeds = [float(r["ns_per_day"]) for r in csv.DictReader(open(tmp_path / "sustained.csv")) if r["ns_per_day"]]
     assert speeds and max(speeds) < 3 * min(speeds)        # no burst after the late report
     assert info["whole_run_ns_per_day"] == 57.0
+
+
+def test_silent_mdrun_failure_does_not_crash(tmp_path):
+    fake = tmp_path / "gmx"
+    fake.write_text("#!/bin/sh\nexit 9\n")
+    fake.chmod(0o755)
+    result = bm.Result("s", "t", "gpu-all", "GPU", "4")
+    bm.run_one(result, tmp_path / "x.tpr", tmp_path / "runs", [str(fake)], {}, 2000, 60)
+    assert result.status == "failed" and "code 9" in result.note
+
+
+def test_own_tpr_names_never_collide_or_replace_standard_systems(tmp_path, monkeypatch):
+    gmx = fake_gmx(tmp_path)
+    monkeypatch.setattr(bm, "machine_info", lambda: {"cpu": "Test", "logical_cpus": "16", "gpus": "Test GPU"})
+    monkeypatch.setattr(bm, "running_mdruns", lambda exclude=frozenset(): [])
+    (tmp_path / "a").mkdir(); (tmp_path / "b").mkdir(); (tmp_path / "run=1").mkdir()
+    for f in (tmp_path / "a" / "bench.tpr", tmp_path / "b" / "bench.tpr", tmp_path / "run=1" / "benchMEM.tpr"):
+        f.write_bytes(b"tpr")
+    out = tmp_path / "out"
+    before = dict(bm.SYSTEMS)
+    try:
+        assert bm.main(["--gmx", str(gmx), "--out", str(out), "--modes", "gpu-all", "--threads", "4,8",
+                        "--steps", "2000", "--tpr", str(tmp_path / "a" / "bench.tpr"),
+                        "--tpr", str(tmp_path / "b" / "bench.tpr"),
+                        "--tpr", str(tmp_path / "run=1" / "benchMEM.tpr")]) == 0
+        systems = {r["system"] for r in csv.DictReader(open(out / "results.csv"))}
+        assert systems == {"bench", "bench_2", "own-benchMEM"}
+        assert bm.SYSTEMS["benchMEM"].kind == "download"
+        # the advice comes from an own system, not the largest standard one
+        assert json.loads((out / "recommended.json").read_text())["gpu"]["system"] in systems
+    finally:
+        bm.SYSTEMS.clear(); bm.SYSTEMS.update(before)

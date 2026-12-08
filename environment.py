@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import threading
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, replace
@@ -142,7 +143,11 @@ def system_tool_checks(
             "running as root" if root else (sudo or "not found"),
             None if (sudo or root) else "System packages cannot be installed from the dashboard without sudo.",
         ))
-    up = [(host, label) for host, label in INTERNET_HOSTS if reachable(host)]
+    # all hosts at once: offline, one-by-one checks held up the whole Home scan for 18 s or more
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(INTERNET_HOSTS) or 1) as pool:
+        results = list(pool.map(lambda item: reachable(item[0]), INTERNET_HOSTS))
+    up = [item for item, ok in zip(INTERNET_HOSTS, results) if ok]
     down = [f"{label} ({host})" for host, label in INTERNET_HOSTS if (host, label) not in up]
     checks.append(EnvironmentCheck(
         "Internet", "ready" if not down else "missing",
@@ -480,35 +485,48 @@ def settings_path() -> Path:
     return base / "md-dashboard" / "settings.json"
 
 
+_SETTINGS_LOCK = threading.RLock()
+
+
 def load_settings() -> dict[str, Any]:
     path = settings_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
-        return {}
+    with _SETTINGS_LOCK:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return {}
     return data if isinstance(data, dict) else {}
+
+
+def _update_settings(changes: dict[str, Any]) -> Path:
+    """Read-modify-write under one lock, written atomically, never over a file that does not parse."""
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _SETTINGS_LOCK:
+        data: dict[str, Any] = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                data = loaded if isinstance(loaded, dict) else {}
+            except json.JSONDecodeError:
+                backup = path.with_suffix(".broken.json")
+                shutil.copy2(path, backup)  # keep the user's file; start a fresh one
+        data.update(changes)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+    return path
 
 
 def save_gromacs_command(command: Sequence[str], version: str | None) -> Path:
     """Persist a verified command after the user explicitly chooses to save it."""
 
-    path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = load_settings()
-    data["gromacs_command"] = list(command)
-    data["gromacs_version"] = version
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
+    return _update_settings({"gromacs_command": list(command), "gromacs_version": version})
 
 
 def save_user_setting(key: str, value: Any) -> Path:
     """Store one dashboard preference (e.g. the last project folder) in the settings file."""
-    path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = load_settings()
-    data[key] = value
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
+    return _update_settings({key: value})
 
 
 def _requirement_specs() -> dict[str, str]:

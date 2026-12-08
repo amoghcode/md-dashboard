@@ -36,6 +36,10 @@ def mdp_for(kind: str, family: str, temperature: float, pressure: float, dt_fs: 
         text = re.sub(r"^define\s*=\s*-DPOSRES\s*\n", "", text, flags=re.M)
     elif restraints and not has_define and kind in ("nvt", "npt", "md"):
         text = re.sub(r"^(integrator\s*=)", r"define = -DPOSRES\n\1", text, count=1, flags=re.M)
+    coupled = re.search(r"^pcoupl\s*=\s*(?!no\b)\S+", text, flags=re.M | re.I)
+    if restraints and coupled and not re.search(r"^refcoord[-_]scaling", text, flags=re.M | re.I):
+        # grompp refuses absolute position restraints with pressure coupling
+        text = text.rstrip("\n") + "\nrefcoord-scaling        = com\n"
     return text
 
 
@@ -269,17 +273,19 @@ class ToolsPane(VerticalScroll):
             dt = self._number("#mdp-dt", "Time step", 0.1)
             if dt > 2.0:
                 raise ValueError("Time steps above 2 fs need hydrogen mass repartitioning; edit by hand.")
-            text = mdp_for(str(self.query_one("#mdp-kind", Select).value),
-                           str(self.query_one("#mdp-family", Select).value),
-                           self._number("#mdp-temp", "Temperature", 1), self._number("#mdp-press", "Pressure"),
-                           dt, self._number("#mdp-length", "Length"), self.query_one("#mdp-posres", Checkbox).value)
+            kind = str(self.query_one("#mdp-kind", Select).value)
+            length = self._number("#mdp-length", "Length", 0.001) if kind in ("nvt", "npt", "md") else 0.0
+            text = mdp_for(kind, str(self.query_one("#mdp-family", Select).value),
+                           self._number("#mdp-temp", "Temperature", 1), self._number("#mdp-press", "Pressure", 0.001),
+                           dt, length, self.query_one("#mdp-posres", Checkbox).value)
         except ValueError as error:
             status.update(Text(str(error), style="red"))
             return
         self.query_one("#mdp-text", TextArea).load_text(text)
         status.update(Text("Generated. Edit it if needed, then Save.", style="dim"))
 
-    def _save_text(self, area: str, path_input: str, status_id: str, executable: bool = False) -> None:
+    def _save_text(self, area: str, path_input: str, status_id: str, executable: bool = False,
+                   confirmed: bool = False) -> None:
         status = self.query_one(status_id, Static)
         text = self.query_one(area, TextArea).text
         raw = self.query_one(path_input, Input).value.strip()
@@ -289,7 +295,12 @@ class ToolsPane(VerticalScroll):
         if not raw:
             status.update(Text("Enter where to save it.", style="red"))
             return
-        path = pp.user_path(raw)
+        path = pp.user_path(raw).expanduser().resolve()
+        if path.exists() and not confirmed:
+            from ui_common import ConfirmDialog
+            self.app.push_screen(ConfirmDialog(f"{path} already exists. Replace it?"),
+                                 lambda ok: ok and self._save_text(area, path_input, status_id, executable, True))
+            return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
@@ -328,7 +339,7 @@ class ToolsPane(VerticalScroll):
             mdp=value("job-mdp"), coordinates=value("job-gro"), topology=value("job-top"),
             checkpoint_in=value("job-cpt"), index=value("job-ndx"),
             restraints=self.query_one("#job-posres", Checkbox).value,
-            maxwarn=integer("job-maxwarn", "Max warnings"))
+            maxwarn=integer("job-maxwarn", "Max warnings") if self.query_one("#job-grompp", Checkbox).value else 0)
 
     def _generate_job(self) -> None:
         status = self.query_one("#job-status", Static)
@@ -344,8 +355,8 @@ class ToolsPane(VerticalScroll):
             path.value = f"{spec.job_name}.sh"
         note = Text("Generated. Check the queue/partition names and modules for your cluster, then Save.",
                     style="dim")
-        if spec.nodes > 1 and not spec.gmx.endswith("_mpi"):
-            note.append("\nSeveral nodes need an MPI build of GROMACS (usually gmx_mpi).", style="yellow")
+        if spec.scheduler == "sge" and spec.memory:
+            note.append("\nSGE: the memory is divided per slot (h_vmem is per slot).", style="dim")
         status.update(note)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

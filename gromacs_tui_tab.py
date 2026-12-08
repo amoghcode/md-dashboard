@@ -384,7 +384,7 @@ class GromacsPrepPane(Horizontal):
         status.update(text)
 
     def _fetch(self) -> None:
-        folder = self._folder()
+        folder = self.workdir or self._folder()
         if not folder:
             self.app.notify("Enter the project folder first; the download is saved in its downloads/ folder.",
                             severity="warning")
@@ -396,6 +396,7 @@ class GromacsPrepPane(Horizontal):
         self._check_pdbfixer()
         chains = [c for c in re.split(r"[,\s]+", self.query_one("#prep-chains", Input).value) if c]
         self.query_one("#prep-fetch", Button).disabled = True
+        self.query_one("#prep-setup", Button).disabled = True  # until the download is in
         self.query_one("#prep-fetch-status", Static).update(Text(f"Downloading {pdb_id.upper()} from RCSB…",
                                                                   style="dim"))
         self._fetch_worker(pdb_id, folder / "downloads", self.query_one("#prep-clean", Checkbox).value,
@@ -417,6 +418,7 @@ class GromacsPrepPane(Horizontal):
 
     def _fetched(self, outcome) -> None:
         self.query_one("#prep-fetch", Button).disabled = False
+        self.query_one("#prep-setup", Button).disabled = not self.workdir or bool(self.project)
         status = self.query_one("#prep-fetch-status", Static)
         if isinstance(outcome, str):
             status.update(Text(outcome, style="red"))
@@ -550,7 +552,8 @@ class GromacsPrepPane(Horizontal):
 
     @on(Select.Changed, "#prep-device")
     def _device_changed(self) -> None:
-        self._suggest_threads(fill=True)
+        # only fill in the benchmark's value where the user has not typed one
+        self._suggest_threads(fill=self.query_one("#prep-threads", Input).value.strip() in ("", "auto"))
 
     def _set_stage(self) -> None:
         """Unlock the cards in order: folder → input files → settings (only once the project exists)."""
@@ -589,7 +592,8 @@ class GromacsPrepPane(Horizontal):
             text.append("\n○ NOT READY YET", style="bold yellow")
             nxt = ("Create or open a project folder (card 1)." if not (self.workdir or project) else
                    "Import or fetch a structure, then press Create project (card 2)." if not project else
-                   "Check cards 3–5, then press Save (card 6).")
+                   ("Check card 3 (Run settings), then press Save (card 4)." if ready_made else
+                    "Check cards 3–5, then press Save (card 6)."))
             text.append(f" · next: {nxt}", style="yellow")
         else:
             running = project.running_step()
@@ -649,6 +653,9 @@ class GromacsPrepPane(Horizontal):
 
     def _show_detection(self, result: "pp.ReadyMade | str") -> None:
         widget = self.query_one("#prep-detect", Static)
+        source = self.query_one("#prep-source", Input).value.strip()
+        if self.project or not source or self._mode() != "readymade":
+            return  # the inputs changed (Start over, Close, another mode) while detecting
         if isinstance(result, str):
             self.detected = None
             widget.update(Text(result, style="yellow"))
@@ -861,6 +868,7 @@ class GromacsPrepPane(Horizontal):
         self.query_one("#prep-salt", Select).value = "NaCl"
         self.query_one("#prep-conc", Input).value = "0.15"
         self.query_one("#prep-threads", Input).value = "auto"
+        self.query_one("#prep-device", Select).value = "auto"
 
     def _close_project(self, message: str = "") -> None:
         """Leave the open project (its runs keep going) and unlock the form for a new set-up."""
@@ -988,7 +996,8 @@ class GromacsPrepPane(Horizontal):
         except ValueError as error:
             status.update(Text(str(error), style="red"))
             return
-        if settings.mode == "readymade" and not self.detected:
+        if settings.mode == "readymade" and (not self.detected
+                                             or not self.query_one("#prep-source", Input).value.strip()):
             status.update(Text("Enter a ready-made system folder that is recognised.", style="red"))
             return
         if settings.mode != "readymade" and not settings.structure:
@@ -1111,14 +1120,18 @@ class GromacsPrepPane(Horizontal):
 
     @on(OptionList.OptionHighlighted, "#prep-steps")
     def _step_highlighted(self, event: OptionList.OptionHighlighted) -> None:
-        if event.option.id and event.option.id != self.selected:
+        # the list may have been rebuilt (e.g. Start over) after this event was queued
+        if event.option.id and event.option.id != self.selected and event.option.id in self._by_key():
             self._select(event.option.id)
 
     def _select(self, key: str) -> None:
         if self.mdp_dirty and self.mdp_loaded_for and self.mdp_loaded_for != key:
             self.app.notify(f"Unsaved changes to mdp/{self.mdp_loaded_for}.mdp were discarded.", severity="warning")
+        steps = self._by_key()
+        if key not in steps:
+            key = next(iter(steps))
         self.selected = key
-        step = self._by_key()[key]
+        step = steps[key]
         mdp_card = self.query_one("#prep-mdp-card")
         mdp_card.display = bool(step.mdp and self.project)
         if step.mdp and self.project and self.mdp_loaded_for != step.mdp:

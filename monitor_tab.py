@@ -277,12 +277,17 @@ class MonitorPane(Vertical):
         def go(ok: bool | None) -> None:
             if not ok:
                 return
+            process = view.process
+            if not jobs.same_process(process):  # it ended while the dialog was open (the PID may be reused)
+                self.app.notify(f"{view.name} has already stopped.")
+                return
             try:
+                stopped = False
                 if view.project_root and view.step_key:
                     import prep_pipeline as pp
-                    pp.Project(view.project_root).load().stop(view.step_key)
-                else:
-                    jobs.stop_process(view.process)
+                    stopped = bool(pp.Project(view.project_root).load().stop(view.step_key))
+                if not stopped:  # not started by GROMACS-TUI (or its record is gone): stop the mdrun itself
+                    jobs.stop_process(process)
             except (OSError, ValueError) as error:
                 self.app.notify(f"Could not stop: {error}", severity="error")
                 return
@@ -303,6 +308,7 @@ class MonitorPane(Vertical):
         if not pane.project or pane.project.root != view.project_root.resolve():
             pane.query_one("#prep-folder", Input).value = str(view.project_root)
             pane._open_project(view.project_root)  # noqa: SLF001 - same app
+        self.app.set_focus(None)  # otherwise focus moving inside Monitor switches the tab straight back
         self.app.query_one(TabbedContent).active = "gromacs-tui"
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

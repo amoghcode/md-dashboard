@@ -33,7 +33,7 @@ NSTEPS = re.compile(r"^\s*nsteps\s*=\s*(-?\d+)\s*$", re.MULTILINE)
 DT = re.compile(rf"^\s*dt\s*=\s*({FLOAT})\s*$", re.MULTILINE)
 OVERRIDE = re.compile(r"^Overriding nsteps with value passed on the command line: (-?\d+) steps", re.MULTILINE)
 INTEGRATOR = re.compile(r"^\s*integrator\s*=\s*(\S+)\s*$", re.MULTILINE)
-SIGNAL = re.compile(r"^Received the (\w+) signal", re.MULTILINE)
+SIGNAL = re.compile(r"^Received the (?:remote |second )?(\w+(?:/\w+)?) signal|^(?:Step \d+: )?(Run time exceeded)", re.MULTILINE)
 FOLDER_RESCAN_SECONDS = 30.0
 FOLDER_DEPTH = 4
 
@@ -64,7 +64,7 @@ def log_from_args(args: list[str], cwd: Path) -> Path:
     if not log:
         deffnm = _option(args, "-deffnm")
         log = f"{deffnm}.log" if deffnm else "md.log"
-    path = (cwd / log) if not os.path.isabs(log) else Path(log)
+    path = Path(os.path.normpath((cwd / log) if not os.path.isabs(log) else Path(log)))
     if not path.exists():
         parts = sorted(path.parent.glob(f"{path.stem}.part*.log"))
         if parts:
@@ -78,7 +78,13 @@ def is_mdrun_command(args: list[str]) -> bool:
     program = Path(args[0]).name
     if program.startswith("mdrun"):
         return True
-    return program.startswith("gmx") and "mdrun" in args[1:3]
+    # gmx [global options such as -quiet -nobackup] mdrun ...
+    for arg in args[1:]:
+        if arg == "mdrun":
+            return program.startswith("gmx")
+        if not arg.startswith("-"):
+            return False
+    return False
 
 
 def _boot_time(proc: Path) -> float | None:
@@ -175,6 +181,7 @@ class LogTracker:
         self.mtime: float | None = None
         self.size = 0
         self.preview = ""                       # end of the file while catching up
+        self.identity: tuple[int, int] | None = None  # (device, inode): a rerun replaces the file
         self.exists = False
 
     @property
@@ -193,9 +200,12 @@ class LogTracker:
             changed, self.exists = self.exists, False
             return changed
         self.exists = True
-        if stat.st_size < self.offset:  # truncated or replaced: start again
+        identity = (stat.st_dev, stat.st_ino)
+        if stat.st_size < self.offset or (self.identity and identity != self.identity):  # truncated or replaced
             self.__init__(self.path)
+            self.identity = identity
             self.exists = True
+        self.identity = identity
         if stat.st_size == self.offset and self.mtime == stat.st_mtime:
             return False
         self.mtime, self.size = stat.st_mtime, stat.st_size
@@ -236,7 +246,7 @@ class LogTracker:
         starts = list(STARTED.finditer(complete))
         signals = list(SIGNAL.finditer(complete))
         if signals and (not starts or signals[-1].start() > starts[-1].start()):
-            self.signal = signals[-1].group(1)
+            self.signal = signals[-1].group(1) or ("-maxh time limit" if signals[-1].group(2) else None)
         elif starts:
             self.signal = None
         if starts:
@@ -360,12 +370,16 @@ class JobBoard:
         name = f"{folder.name} · {title}" if title else f"{folder.name}/{log.stem}"
         reached = state.total_steps is not None and state.current_step is not None \
             and state.current_step >= state.total_steps
+        # stopped early: a TERM/INT signal (local, remote or second) or the -maxh time limit
+        elif_stopped = state.status is RunStatus.COMPLETE and not reached and bool(tracker.signal)
         if state.status is RunStatus.ERROR:
             status = "error"
-        elif state.status is RunStatus.COMPLETE and tracker.signal and not reached:
+        elif elif_stopped:
             status = "stopped"
-            state = replace(state, error_message=f"mdrun received the {tracker.signal} signal and stopped at step "
-                                                 f"{state.current_step:,}; it wrote a checkpoint (continue with -cpi).")
+            at = f"step {state.current_step:,}" if state.current_step is not None else "an early step"
+            why = (f"mdrun stopped ({tracker.signal})" if tracker.signal and "limit" in tracker.signal else
+                   f"mdrun received the {tracker.signal} signal and stopped")
+            state = replace(state, error_message=f"{why} at {at}; it wrote a checkpoint (continue with -cpi).")
         elif state.status is RunStatus.COMPLETE:
             status = "complete"
         elif process:
@@ -388,8 +402,19 @@ class JobBoard:
                        watched, tracker.read_fraction if tracker.catching_up else None, minimisation)
 
 
+def same_process(process: MdrunProcess) -> bool:
+    """True if the PID still belongs to this mdrun (same command line), not a reused PID."""
+    try:
+        args = Path(f"/proc/{process.pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return tuple(a.decode(errors="replace") for a in args if a) == tuple(process.args)
+
+
 def stop_process(process: MdrunProcess) -> None:
     """SIGTERM: mdrun finishes the current step, writes a checkpoint and exits."""
+    if not same_process(process):
+        raise ValueError("that mdrun has already ended")
     os.kill(process.pid, signal.SIGTERM)
 
 

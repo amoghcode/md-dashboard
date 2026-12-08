@@ -477,7 +477,7 @@ class HomePane(Horizontal):
         try:
             folder = ffs.install_forcefield(port, top, log=lines.append)
             ok, message = True, f"Installed {folder.name}. It is now in the GROMACS-TUI force-field list."
-        except (OSError, ValueError) as error:
+        except Exception as error:  # noqa: BLE001 - network/archive errors of any kind are shown, not fatal
             ok, message = False, str(error)
         self.app.call_from_thread(self._ff_installed, ok, message, lines)
 

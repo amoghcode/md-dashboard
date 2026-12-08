@@ -24,7 +24,10 @@ def charmm_parameter_files(entries: Sequence[str]) -> list[Path]:
     for entry in entries:
         path = Path(entry).expanduser()
         if path.is_dir():
-            files += sorted(p for p in path.rglob("*") if p.suffix.lower() in CHARMM_PARAMETER_SUFFIXES)
+            # the folder itself only (CHARMM's toppar has test and example subfolders), and .inp files only
+            # when their name says par or top, as ParmEd requires
+            files += sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in CHARMM_PARAMETER_SUFFIXES
+                            and (p.suffix.lower() != ".inp" or any(k in p.name.lower() for k in ("par", "top"))))
         elif path.is_file():
             files.append(path)
         else:
@@ -50,6 +53,12 @@ def convert(kind: str, topology: Path, coordinates: Path, out_dir: Path, name: s
     from parmed import gromacs as pmd_gromacs
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    outputs = {"amber-gromacs": (".top", ".gro"), "charmm-gromacs": (".top", ".gro"),
+               "gromacs-amber": (".prmtop", ".rst7"), "gromacs-charmm": (".psf", ".crd", ".prm", ".rtf")}[kind]
+    inputs = {topology.resolve(), coordinates.resolve()}
+    clash = [out_dir / f"{name}{suffix}" for suffix in outputs if (out_dir / f"{name}{suffix}").resolve() in inputs]
+    if clash:
+        raise ValueError(f"The output would overwrite the input {clash[0]}: choose another name or folder.")
     notes: list[str] = []
     if kind == "amber-gromacs":
         structure = parmed.load_file(str(topology), xyz=str(coordinates))
@@ -58,7 +67,16 @@ def convert(kind: str, topology: Path, coordinates: Path, out_dir: Path, name: s
         from parmed.charmm import CharmmCrdFile, CharmmParameterSet, CharmmPsfFile
         psf = CharmmPsfFile(str(topology))
         files = charmm_parameter_files(parameters)
-        psf.load_parameters(CharmmParameterSet(*[str(p) for p in files]))
+        params = CharmmParameterSet()
+        for path in files:  # by type, so upper-case names (TOP.RTF, PAR.PRM) work too
+            suffix = path.suffix.lower()
+            if suffix in (".rtf", ".top"):
+                params.read_topology_file(str(path))
+            elif suffix == ".str":
+                params.read_stream_file(str(path))
+            else:
+                params.read_parameter_file(str(path))
+        psf.load_parameters(params)
         if coordinates.suffix.lower() == ".crd":
             psf.coordinates = CharmmCrdFile(str(coordinates)).coordinates
         else:

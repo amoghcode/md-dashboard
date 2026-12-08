@@ -56,3 +56,31 @@ def test_charmm_parameter_files_are_ordered(tmp_path):
     assert [p.suffix for p in files] == [".rtf", ".prm", ".str"]
     with pytest.raises(ValueError):
         fc.charmm_parameter_files([str(tmp_path / "missing")])
+
+
+def test_walltime_formats_per_scheduler_and_validation():
+    import job_scripts as js
+    with pytest.raises(ValueError, match="HH:MM:SS"):
+        js.walltime_seconds("1:00")                 # schedulers read this as 1 minute
+    with pytest.raises(ValueError):
+        js.walltime_seconds("24:99:00")
+    with pytest.raises(ValueError, match="10:00"):
+        js.walltime_seconds("0:05:00")
+    spec = js.JobSpec(scheduler="pbspro", walltime="2-00:00:00")
+    assert "#PBS -l walltime=48:00:00" in js.render(spec)
+    assert "#$ -l h_rt=48:00:00" in js.render(js.JobSpec(scheduler="sge", walltime="2-00:00:00"))
+    assert "--time=2-00:00:00" in js.render(js.JobSpec(scheduler="slurm", walltime="48:00:00"))
+    assert "#BSUB -W 1:59" in js.render(js.JobSpec(scheduler="lsf", walltime="1:59:59"))
+    sge = js.render(js.JobSpec(scheduler="sge", memory="32G", threads_per_rank=32))
+    assert "h_vmem=1024M" in sge
+    with pytest.raises(ValueError, match="MPI build"):
+        js.render(js.JobSpec(nodes=2, gmx="gmx"))
+    with pytest.raises(ValueError, match="Topology"):
+        js.render(js.JobSpec(grompp=True, topology=""))
+
+
+def test_production_mdp_with_restraints_sets_refcoord_scaling():
+    from tools_tab import mdp_for
+    text = mdp_for("md", "charmm", 300, 1.0, 2, 10, True)
+    assert "-DPOSRES" in text and "refcoord-scaling" in text
+    assert "refcoord-scaling" not in mdp_for("md", "charmm", 300, 1.0, 2, 10, False)
