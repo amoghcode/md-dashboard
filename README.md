@@ -1,25 +1,137 @@
 # MD Dashboard Prototype
 
-A Textual terminal prototype for molecular-dynamics project setup and GROMACS
-run monitoring. The overview summarizes the current Python and GROMACS
-environment. Separate tabs provide setup guidance, GROMACS command
-verification, monitoring for existing `mdrun` logs, and an analysis workspace
-placeholder for methods that will be supplied later.
+A Textual terminal prototype for setting up, running, monitoring and analysing
+GROMACS molecular-dynamics simulations. It has five tabs:
 
-## Features
+| Tab | Purpose | State |
+| --- | --- | --- |
+| Home | Everything needed to set up the machine: tool overview, Python packages (with Install buttons), detected GROMACS, and download + build of any official GROMACS release for CPU or NVIDIA GPU | available |
+| GROMACS-TUI | Build and run a system step by step (topology, box, solvate, ions, minimise, NVT, NPT, production), or run a ready-made CHARMM-GUI folder (CHARMM36 or Amber) with its own protocol; checks after each step | available |
+| Monitor | Every mdrun running on this machine plus watched logs and folders, in one live table with the detailed dashboard for the selected run | available |
+| Analysis | Structural and thermodynamic analysis, step by step or automated | RMSD, RMSF, RoG |
 
-- Tabbed Textual interface with a combined overview, setup, GROMACS, and monitor screens
-- Environment overview for Python, project packages, GROMACS, and WSL2
-- Install Python requirements in the project `.venv` after confirmation
-- Install GROMACS after confirmation, choosing a CUDA source build for compatible NVIDIA GPUs when supported
-- Verify and save a GROMACS executable command in per-user settings
-- Analysis tab with Structural and Thermodynamic categories; Structural reveals inert RMSD, RMSF, and RoG placeholder buttons
-- Current step, simulated time, progress percentage, speed, and ETA
-- Latest temperature and pressure parsed from the GROMACS log
-- Warning and LINCS warning detection
-- Waiting, starting, running, complete, and error states
-- Live dashboard, one-shot output, and JSON output
-- Safe handling of missing, empty, and partially written logs
+## Home tab
+
+- **System tools**: what the dashboard needs outside Python packages — `pip` (used by every package
+  Install button), `apt-get` and `sudo` (used to install CMake and compilers), and an internet
+  connection to PyPI, manual.gromacs.org, ftp.gromacs.org and mackerell.umaryland.edu (packages,
+  latest GROMACS version, GROMACS source, CHARMM36 port). A missing tool is shown with what to do.
+- **Python packages**: required, development and optional packages with their status. Each missing
+  package has an **Install** button (pip, into the Python running the dashboard, using the version
+  range in `requirements.txt`); **Install all missing** does them together.
+- **GROMACS on this machine**: the detected or saved `gmx`, its version and GPU support. Verify and
+  save a different command or executable as the default.
+- **Force fields**: lists the force fields of that GROMACS and adds the CHARMM36 port for GROMACS
+  (MacKerell lab, https://mackerell.umaryland.edu/charmm_ff.shtml#gromacs), which GROMACS does not ship.
+  The default is the lab's default, `charmm36-feb2026_cgenff-5.0` (CHARMM36/36m, standard LJ, as
+  CHARMM-GUI uses); CGenFF 4.6, LJ-PME and July 2022 ports are selectable. The archive is checked to
+  contain only the one `.ff` folder, extracted safely and moved into `share/gromacs/top`; the lab
+  publishes no checksums, so the source URL and the archive's MD5 are written to
+  `<name>.ff/md-dashboard-source.txt`.
+- **Get and build GROMACS**: the newest release is read from the official download page
+  (manual.gromacs.org), together with its published MD5; older series are selectable. Choose
+  **CPU only** or **GPU (NVIDIA CUDA)** and an install folder (default
+  `~/software/gromacs-<version>-<cpu|cuda>`).
+  - **Check prerequisites** verifies CMake 3.28+, GCC 11+, make, disk space, memory and, for GPU
+    builds, an NVIDIA GPU (compute capability 5.0+), CUDA 12.1+ and a host compiler that nvcc accepts
+    (the newest installed g++ that compiles a test kernel is chosen, e.g. g++-13 for CUDA 12.4).
+    Missing apt packages can be installed from the dashboard; this is the only step that uses sudo.
+  - **Download and build** downloads the source archive, checks the MD5, configures with CMake
+    (`GMX_BUILD_OWN_FFTW=ON`), compiles, installs as your user, checks `gmx --version` (and CUDA
+    support for GPU builds) and saves the new `gmx` as the default. Output streams live with a
+    progress bar and time estimate; the build can be cancelled. The full log is kept in
+    `<install folder>/md-dashboard-build.log` and the temporary build folder is removed on success.
+  - Building requires Linux; on Windows run the dashboard inside WSL (Ubuntu).
+
+## GROMACS-TUI tab
+
+A project is one folder. Steps use the file names of the standard GROMACS protein-in-water
+workflow and run in order:
+
+| Step | Tool | Reads → writes | Check after the step |
+| --- | --- | --- | --- |
+| 1 Topology | pdb2gmx | input.pdb → processed.gro, topol.top, posre.itp | atoms, total charge |
+| 2 Box | editconf | processed.gro → newbox.gro | box vectors, volume |
+| 3 Solvate | solvate | newbox.gro → solv.gro | waters added |
+| 4 Ions | grompp + genion | solv.gro → solv_ions.gro | ions added, net charge 0 |
+| 5 Minimisation | grompp + mdrun | solv_ions.gro → em.gro | Fmax < emtol, Epot < 0 |
+| 6 NVT | grompp + mdrun | em.gro → nvt.gro/.cpt | temperature vs target |
+| 7 NPT | grompp + mdrun | nvt.gro/.cpt → npt.gro/.cpt | temperature, pressure, density |
+| 8 Production | grompp + mdrun | npt.gro/.cpt → md.xtc/.edr/.log | temperature, pressure, ns/day |
+
+- **Starting points**: a protein PDB (runs pdb2gmx with the chosen force field and water model), a
+  prepared system — structure + `.top` — entering at Box, Solvate, Ions or Minimisation, or a
+  **ready-made system folder** (below). Files the topology `#include`s beside it (e.g. `toppar/*.itp`,
+  `posre*.itp`, local `.ff` folders) are copied.
+- **Force fields and water models** are listed from the selected GROMACS installation and from `.ff`
+  folders in the project; water models come from each force field's `watermodels.dat`.
+- **MDP files** (`mdp/ions|em|nvt|npt|md.mdp`) are generated with the nonbonded settings of the force-field
+  family (CHARMM: 1.2 nm, force-switch, no dispersion correction; AMBER/OPLS: 1.0 nm with `DispCorr
+  EnerPres`), V-rescale thermostat, C-rescale barostat, h-bond constraints, position restraints during
+  NVT/NPT, and a recorded velocity seed. They can be edited in the tab before a step runs.
+- **Ion names** for `genion` are read from the force field (`NA`/`CL`, `SOD`/`CLA`, `K`/`POT` …). The
+  `grompp` that prepares `genion` uses cut-off electrostatics because the system is not neutral yet.
+- **Running**: each step is written to `.md-dashboard/run_<step>.sh` and started detached, so the exact
+  commands are kept with the data and long runs continue if the dashboard is closed (reopen the project
+  to follow them). **Stop** sends SIGTERM so mdrun writes a checkpoint; **Continue from checkpoint**
+  resumes. **Run all remaining** chains steps and stops at a failure or a failed check. Re-running a step
+  marks later steps as needing a re-run. grompp warnings are not allowed unless you raise *Max warns*.
+- **Failures** are explained under Checks: grompp warnings with their text (and the advice to fix them
+  rather than raise *Max warns*), or GROMACS's fatal error message.
+- **Checks** are saved in `.md-dashboard/project.json`; energy series are saved under `checks/` as
+  `.xvg`, `.csv` and `.png`. Thresholds marked *rule of thumb* (temperature within 5 K of target,
+  density 950–1100 kg/m³) are sanity flags, not pass/fail criteria from the GROMACS documentation.
+
+### Ready-made systems (CHARMM-GUI)
+
+Give the input folder and the project (output) folder. The input is recognised as:
+
+- **CHARMM-GUI** (Solution or Membrane Builder, CHARMM36 or Amber): the download folder or its
+  `gromacs/` subfolder with `step*_input.gro`, `topol.top`, `index.ndx`, `toppar/` and the numbered
+  `step*_minimization/equilibration/production.mdp` files (e.g. 4.0 → 4.1 → 5, or 6.0 → 6.1 … 6.6 → 7).
+  The starting structure is read from the CHARMM-GUI `README` (`set init`).
+- **md-dashboard layout** (the earlier "Run prepared simulation" button): `box_mixed.gro`,
+  `system.top`, `em.mdp` → `npt_eq.mdp` → `npt_prod.mdp`.
+
+The structure, topology and included files, index and MDPs are copied into the project (the input folder
+is not changed) and each MDP becomes one step, run with the commands of the CHARMM-GUI README:
+`grompp -c <previous>.gro -r <input>.gro -n index.ndx` (`-r` only when the MDP's `define` turns on
+position restraints) and `mdrun -deffnm <mdp name>`. In addition, each stage after a dynamics stage
+reads the previous checkpoint with `-t`, which continues exactly instead of from the velocities stored
+in the `.gro`. Production runs as one `step7_production` (or `step5_production`) run rather than the
+README's 10 chunks; extend it with Continue. The step list shows each stage's ensemble, length,
+temperature and restraint strengths read from its MDP, and follows edits made in the MDP panel.
+
+The force field is taken from the topology: an `#include`d `<name>.ff`, or for CHARMM-GUI's own
+`toppar/forcefield.itp` from its `[ defaults ]` 1-4 scaling (CHARMM 1.0/1.0, Amber 0.5/0.8333,
+OPLS 0.5/0.5). CHARMM-GUI minimises for a fixed number of steps and goes on to restrained equilibration
+whether or not Fmax reached `emtol`; for ready-made systems this is therefore a warning, not a failure.
+
+## Monitor tab
+
+- **Runs on this machine are found automatically**: every `mdrun` process (`gmx`, `gmx_mpi` or
+  `mdrun`, started from the dashboard, a terminal or a script) is read from `/proc` — its folder, its
+  log (`-g`, `-deffnm`, or `md.log`; `-noappend` part files resolved) and any `-nsteps` override. MPI
+  ranks of one run show as one row. Runs that end stay in the list for the session.
+- **Watch** adds a log file or a folder (searched four levels deep and rescanned every 30 s), e.g. a
+  drive of production runs or a folder synced from a cluster. Only real mdrun logs are picked up (files
+  that start with the mdrun banner). The watch list is saved in the dashboard settings.
+- **The table** shows, for each run: status, progress, simulated / target time, ns/day, time left,
+  temperature, warnings and how long ago the log was last written; the GPU line above shows
+  utilisation and memory (`nvidia-smi`).
+- **Speed** is measured from the log itself: simulated time since the last `Started mdrun` divided by
+  the wall time from that start to the latest write. It is available as soon as a run is found and is
+  not confused by earlier segments of a continued run.
+- **Status**: *running* (an mdrun on this machine writes the log), *complete*, *stopped* (stopped by a
+  signal — the log's `Received the TERM signal` — or its process ended this session), *error* (fatal
+  error in the log), and *not running here* for unfinished logs with no local process: they may be
+  running on another machine or have stopped; *Last write* tells which.
+- **The selected run** is shown with the repository's dashboard panels plus its folder, PID, running time
+  and command line. **Stop run** sends SIGTERM so mdrun writes a checkpoint; for a GROMACS-TUI step it
+  goes through the project, so the step is recorded as stopped and can be continued. **Open in
+  GROMACS-TUI** opens the run's project.
+- Logs are read incrementally (only new bytes); a large log is caught up at most 32 MB per refresh
+  while its row shows the end of the file, so one huge log never stalls the others.
 
 ## Install and run
 
@@ -47,20 +159,11 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-Setup builds the lab default GROMACS 2026.2 from source for both CPU and NVIDIA
-CUDA modes. Builds run as the normal Linux/WSL user and install separately under
-~/software/gromacs-2026.2-cpu or ~/software/gromacs-2026.2-gpu. Only prerequisite
-packages require sudo. Existing directories are preserved, and the verified
-command is saved for subsequent use.
-
-Preflight requires at least 2 GiB available RAM and 6 GiB free space in HOME,
-CMake 3.28+, and working C/C++ compilers. Parallelism is limited by available
-memory and cores (maximum four jobs). CUDA compiles a small test with the selected
-CXX compiler before downloading GROMACS; unsupported combinations stop with
-guidance to set CC/CXX. The build configuration and version output are retained
-in the installation directory. A version check verifies the binary, not a real
-GPU simulation. Use the GROMACS screen to select other existing installations.
-CPU fallback remains explicit in the setup plan when GPU prerequisites are unsupported.
+Then launch `python dashboard.py` and use the Home tab to install any missing
+packages and to download and build GROMACS (see *Home tab* above). Only the
+optional prerequisite install step uses sudo; GROMACS itself is built and
+installed as your user. A version check verifies the binary, not a real GPU
+simulation.
 
 ## Usage
 
@@ -142,8 +245,8 @@ For a manual TUI smoke check, launch `python dashboard.py` and:
    optionally save the verified command.
 4. Open Analysis and select Structural to reveal RMSD, RMSF, and RoG buttons.
    Confirm that selecting these buttons or Thermodynamic has no effect.
-5. Open Monitor, enter a GROMACS log path and optional MDP path, then start
-   monitoring. Use a real existing log to see parsed progress and metrics.
+5. Start an mdrun (from GROMACS-TUI or a terminal) and open Monitor: it appears within two seconds.
+   Watch a folder of finished runs to see them listed as complete.
 6. Press `Ctrl+Q` to exit.
 
 The automated tests cover completed, partial, empty, missing, warning, and
@@ -154,7 +257,15 @@ fatal-error logs, plus unit conversion, speed, ETA, and restarted simulations.
 ```text
 dashboard.py   Rich log dashboard and command-line interface
 environment.py Python dependency and GROMACS inspection/configuration
-tui.py         Textual app, environment screens, and setup guide
+tui.py         Textual app shell and tabs (Home, GROMACS-TUI, Monitor, Analysis)
+jobs.py        Monitor: mdrun process discovery, incremental log following, run status
+monitor_tab.py Monitor tab UI
+home_tab.py    Home tab: overview, packages, GROMACS detection and build UI
+gromacs_build.py  Release lookup, prerequisite checks, and the GROMACS builder
+ui_common.py   Shared dialog and table helpers
+prep_pipeline.py  GROMACS-TUI steps: settings, MDP generation, scripts, detached runs, checks
+gromacs_tui_tab.py  GROMACS-TUI tab UI
+forcefields.py  CHARMM36 port download and installation into a GROMACS
 monitor.py     Repeated observations and live metric coordination
 parser.py      MDP, progress, energy, warning, and status parsing
 metrics.py     Speed and ETA calculations
@@ -164,12 +275,14 @@ tests/         Parser and calculation tests
 
 ## Limitations
 
-- CPU GROMACS installation uses the configured Debian/Ubuntu repository package;
-  CUDA builds use the pinned GROMACS 2026.4 source release. The installer does
-  not edit shell profiles automatically.
-- It monitors existing GROMACS logs; it does not prepare or launch simulations.
+- GROMACS builds need Linux (or WSL) and an internet connection; GPU builds
+  support NVIDIA CUDA only. The builder does not edit shell profiles; the new
+  `gmx` path is saved in the dashboard settings.
+- The older plan-based installer in `environment.py` (`gromacs_install_plan`,
+  `install_gromacs`) is no longer used by the TUI and is kept for its tests.
+- Building in GROMACS-TUI targets soluble proteins in water; membranes and ligands should be built in
+  CHARMM-GUI and run as a ready-made system. Enhanced sampling is not covered.
+- Time steps above 2 fs (hydrogen mass repartitioning) must be set by editing the MDP.
 - Temperature and pressure are parsed from log text.
-- A static partial log cannot reveal speed. Live speed requires observing it
-  grow.
-- An unfinished log with progress is shown as running even if its external
-  process stopped between refreshes.
+- The Monitor sees processes of this machine only (inside WSL: Linux processes, not Windows ones).
+  Runs elsewhere are followed through their logs and shown as *not running here*.

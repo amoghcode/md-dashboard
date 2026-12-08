@@ -37,6 +37,7 @@ class EnvironmentCheck:
     status: str
     detail: str
     recommendation: str | None = None
+    install_spec: str | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,67 @@ class EnvironmentReport:
     gmxlib: str | None
     gmxdata: str | None
     wsl_check: EnvironmentCheck | None
+    system_tools: tuple[EnvironmentCheck, ...] = ()
+
+
+# Hosts the dashboard downloads from: Python packages, GROMACS sources, force-field ports.
+INTERNET_HOSTS = (("pypi.org", "Python packages"), ("manual.gromacs.org", "latest GROMACS version"),
+                  ("ftp.gromacs.org", "GROMACS source"), ("mackerell.umaryland.edu", "CHARMM36 force field"))
+
+
+def _reachable(host: str, timeout: float = 3.0) -> bool:
+    import socket
+    try:
+        with socket.create_connection((host, 443), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def system_tool_checks(
+    *,
+    python: str = sys.executable,
+    which=shutil.which,
+    run=subprocess.run,
+    reachable=_reachable,
+    is_root: bool | None = None,
+) -> tuple[EnvironmentCheck, ...]:
+    """Tools the dashboard itself relies on outside Python packages: pip and apt-get/sudo for the Install
+    buttons, and an internet connection for every download."""
+    checks = []
+    try:
+        result = run([python, "-m", "pip", "--version"], check=False, capture_output=True, text=True, timeout=30)
+        pip_ok, pip_out = result.returncode == 0, (result.stdout or "").split(" from ")[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        pip_ok, pip_out = False, ""
+    checks.append(EnvironmentCheck(
+        "pip", "ready" if pip_ok else "missing",
+        pip_out or "pip is not available for this Python.",
+        None if pip_ok else "The package Install buttons need pip: run 'sudo apt-get install python3-pip', or "
+                            "create a venv with 'python3 -m venv .venv' (needs python3-venv).",
+    ))
+    if platform.system() == "Linux":
+        apt = which("apt-get")
+        checks.append(EnvironmentCheck(
+            "apt-get", "ready" if apt else "missing",
+            apt or "not found (the system-package Install buttons support Debian and Ubuntu).",
+            None if apt else "Install CMake and a C/C++ compiler with your distribution's package manager.",
+        ))
+        root = (os.geteuid() == 0) if is_root is None else is_root
+        sudo = which("sudo")
+        checks.append(EnvironmentCheck(
+            "sudo", "ready" if (sudo or root) else "missing",
+            "running as root" if root else (sudo or "not found"),
+            None if (sudo or root) else "System packages cannot be installed from the dashboard without sudo.",
+        ))
+    up = [(host, label) for host, label in INTERNET_HOSTS if reachable(host)]
+    down = [f"{label} ({host})" for host, label in INTERNET_HOSTS if (host, label) not in up]
+    checks.append(EnvironmentCheck(
+        "Internet", "ready" if not down else "missing",
+        "reaches " + ", ".join(label for _, label in up) if not down else "cannot reach " + ", ".join(down),
+        None if not down else "Downloads (packages, GROMACS, force fields) need these sites.",
+    ))
+    return tuple(checks)
 
 
 def _linux_gromacs_install_plan(
@@ -432,12 +494,23 @@ def save_gromacs_command(command: Sequence[str], version: str | None) -> Path:
     return path
 
 
-def _requirement_names() -> tuple[str, ...]:
+def save_user_setting(key: str, value: Any) -> Path:
+    """Store one dashboard preference (e.g. the last project folder) in the settings file."""
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = load_settings()
+    data[key] = value
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _requirement_specs() -> dict[str, str]:
+    """Map each normalised requirement name to its full pip specifier line."""
     requirements = Path(__file__).with_name("requirements.txt")
     if not requirements.exists():
-        return ("rich",)
+        return {"rich": "rich"}
 
-    names: list[str] = []
+    specs: dict[str, str] = {}
     for raw_line in requirements.read_text(encoding="utf-8").splitlines():
         line = raw_line.split("#", 1)[0].strip()
         if not line or line.startswith(("-", ".")):
@@ -445,22 +518,57 @@ def _requirement_names() -> tuple[str, ...]:
         match = re.match(r"([A-Za-z0-9_.-]+)", line)
         if match:
             name = match.group(1).replace("_", "-").lower()
-            if name not in names:
-                names.append(name)
-    return tuple(names or ("rich",))
+            specs.setdefault(name, line)
+    return specs or {"rich": "rich"}
 
 
-def _package_check(name: str, *, optional: bool = False) -> EnvironmentCheck:
+def install_python_package(spec: str) -> tuple[bool, str]:
+    """Install one requirement with pip into the interpreter running this app."""
+    return install_python_packages([spec])
+
+
+def install_python_packages(specs: Sequence[str]) -> tuple[bool, str]:
+    """Install requirements with pip into the interpreter running this app.
+
+    The interpreter is the same one the environment checks inspect, so a
+    successful install is visible to the next scan without restarting.
+    """
+    spec = ", ".join(specs)
+    command = [
+        sys.executable, "-m", "pip", "install",
+        "--disable-pip-version-check", "--progress-bar", "off", *specs,
+    ]
+    try:
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
+    except OSError as error:
+        return False, f"Could not start pip: {error}"
+    importlib.invalidate_caches()
+    if result.returncode == 0:
+        return True, f"Installed {spec} into {sys.executable}."
+    output = (result.stderr.strip() or result.stdout.strip())
+    if "externally-managed-environment" in output:
+        return False, (
+            f"pip refused to install {spec}: this Python ({sys.executable}) is managed by the operating "
+            "system. Use the Setup tab to create the project .venv, then launch the app with that Python."
+        )
+    tail = "\n".join(output.splitlines()[-6:])
+    return False, f"pip could not install {spec} (exit {result.returncode}).\n{tail}".strip()
+
+
+def _package_check(name: str, *, optional: bool = False, spec: str | None = None) -> EnvironmentCheck:
     try:
         version = importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         if optional:
-            return EnvironmentCheck(name, "optional", "Not installed; this package is optional.")
+            return EnvironmentCheck(
+                name, "optional", "Not installed; this package is optional.", install_spec=spec or name
+            )
         return EnvironmentCheck(
             name,
             "missing",
             "Not installed in the active Python environment.",
             "Install the project requirements in the environment used to launch the app.",
+            install_spec=spec or name,
         )
     return EnvironmentCheck(
         name,
@@ -469,10 +577,62 @@ def _package_check(name: str, *, optional: bool = False) -> EnvironmentCheck:
     )
 
 
+GMXRC_VARIABLES = ("GMXBIN", "GMXLDLIB", "GMXMAN", "GMXDATA")
+
+
+def gromacs_prefix(command: Sequence[str]) -> Path | None:
+    """Install prefix of a native gmx command (…/prefix/bin/gmx), or None (e.g. WSL launchers)."""
+    if not command:
+        return None
+    executable = command[0]
+    located = executable if os.path.isabs(executable) else shutil.which(executable)
+    if not located:
+        return None
+    path = Path(located).resolve()
+    return path.parent.parent if path.parent.name == "bin" else None
+
+
+def gromacs_environment(command: Sequence[str], base: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for running `command` without another GROMACS install leaking in.
+
+    A sourced GMXRC exports LD_LIBRARY_PATH and GMXDATA/GMXBIN/... for one install.
+    LD_LIBRARY_PATH outranks a binary's own RUNPATH, so a different gmx would load
+    that install's libgromacs (and read its data files). Entries belonging to other
+    GROMACS installs are dropped; everything else is kept.
+    """
+    env = dict(os.environ if base is None else base)
+    prefix = gromacs_prefix(command)
+    if prefix is None:
+        return env
+
+    def belongs_elsewhere(value: str) -> bool:
+        try:
+            resolved = Path(value).expanduser().resolve()
+        except OSError:
+            return False
+        return resolved != prefix and prefix not in resolved.parents
+
+    library_paths = [entry for entry in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if entry]
+    kept = [
+        entry for entry in library_paths
+        if not (belongs_elsewhere(entry) and any(Path(entry).expanduser().glob("libgromacs*.so*")))
+    ]
+    if kept != library_paths:
+        if kept:
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(kept)
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    for variable in GMXRC_VARIABLES:
+        if variable in env and belongs_elsewhere(env[variable]):
+            env.pop(variable)
+    return env
+
+
 def probe_gromacs(command: Sequence[str], source: str = "configured") -> GromacsInstallation | None:
     try:
         result = subprocess.run(
             [*command, "--version"],
+            env=gromacs_environment(command),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -591,12 +751,12 @@ def inspect_environment() -> EnvironmentReport:
         None if python_ok else "Python 3.10 or newer is required by this codebase.",
     )
 
-    package_names = _requirement_names()
+    specs = _requirement_specs()
     required = tuple(
-        _package_check(name) for name in package_names if name not in DEVELOPMENT_PACKAGES
+        _package_check(name, spec=spec) for name, spec in specs.items() if name not in DEVELOPMENT_PACKAGES
     )
     development = tuple(
-        _package_check(name) for name in package_names if name in DEVELOPMENT_PACKAGES
+        _package_check(name, spec=spec) for name, spec in specs.items() if name in DEVELOPMENT_PACKAGES
     )
     optional = tuple(_package_check(name, optional=True) for name in OPTIONAL_PACKAGES)
 
@@ -627,6 +787,7 @@ def inspect_environment() -> EnvironmentReport:
         gmxlib=os.environ.get("GMXLIB"),
         gmxdata=os.environ.get("GMXDATA"),
         wsl_check=wsl_check,
+        system_tools=system_tool_checks(),
     )
 
 
@@ -649,7 +810,8 @@ def main() -> None:
 
     print(f"Operating system: {report.operating_system}")
     print(f"Python: {report.python_check.status.upper()} — {report.python_check.detail}")
-    for check in (*report.required_packages, *report.development_packages, *report.optional_packages):
+    for check in (*report.system_tools, *report.required_packages, *report.development_packages,
+                  *report.optional_packages):
         print(f"{check.name}: {check.status.upper()} — {check.detail}")
     print(f"GROMACS: {report.gromacs_check.status.upper()} — {report.gromacs_check.detail}")
     print(f"Settings: {report.config_path}")

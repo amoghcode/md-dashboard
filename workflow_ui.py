@@ -1,6 +1,7 @@
 """Background analysis and prepared simulation workflows."""
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from textual import work
 from textual.screen import Screen
 from textual.containers import VerticalScroll
 from textual.widgets import Button, Input, Static
+from environment import gromacs_environment
 from execution import gmx_command
 
 class WorkflowScreen(Screen):
@@ -80,7 +82,12 @@ class WorkflowScreen(Screen):
     def run_job(self, values):
         folder = None
         try:
-            env = dict(os.environ, MD_GMX_COMMAND=self.command)
+            try:
+                command_tokens = shlex.split(self.command)
+            except ValueError:
+                command_tokens = []
+            # Keep another install's GMXRC (LD_LIBRARY_PATH, GMXDATA) away from this gmx.
+            env = dict(gromacs_environment(command_tokens), MD_GMX_COMMAND=self.command)
             old = os.environ.get("MD_GMX_COMMAND")
             # Validate without changing process-wide environment.
             import shlex
