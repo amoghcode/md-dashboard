@@ -50,6 +50,9 @@ GROMACS molecular-dynamics simulations. It has five tabs:
     between set-ups the summary warns that heat, not the set-up, explains part of the difference.
     `--cool-down 65` waits before each run until the GPU is at 65 °C (peak speed); without it, after a
     warm-up, runs are compared at the temperature long production runs reach.
+  - **Power**: the battery state is recorded for every run. Many laptops cap GPU power while the
+    battery charges or runs down: on one laptop the same system ran at 30 ns/day while charging and
+    70-90 ns/day with a full battery. Benchmark on mains power with a full battery.
   - **Sustained run** (`--sustained 10`): afterwards the recommended set-up runs 10 minutes, logging speed,
     GPU temperature, clock and power every 30 s (`sustained.csv`, `sustained.png`). Laptops often settle
     well below their short-run speed; plan production with the sustained value.

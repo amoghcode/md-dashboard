@@ -130,6 +130,7 @@ class Result:
     samples: str = ""            # each repeat's ns/day
     gpu_temp_c: float | None = None       # mean GPU temperature while timed (all repeats)
     gpu_clock_mhz: float | None = None    # mean GPU SM clock while timed: a low value means heat throttling
+    power: str = ""              # battery state during the run: Full, Not charging, Charging, Discharging
     status: str = "pending"      # ok | failed | skipped
     note: str = ""
 
@@ -154,6 +155,21 @@ def gmx_info(gmx: list[str], env: dict[str, str]) -> dict[str, str]:
     match = re.search(r"Data prefix:\s*(.+)", text)
     info["data_top"] = str(Path(match.group(1).strip()) / "share" / "gromacs" / "top") if match else ""
     return info
+
+
+def battery_state() -> str:
+    """The laptop battery's status ('' on desktops). Many laptops cap GPU power while charging or on battery,
+    which can halve GROMACS speed, so it is recorded for every run."""
+    for supply in sorted(Path("/sys/class/power_supply").glob("*")):
+        try:
+            if (supply / "type").read_text().strip() == "Battery":
+                return (supply / "status").read_text().strip()
+        except OSError:
+            continue
+    return ""
+
+
+LIMITED_POWER = ("Charging", "Discharging")
 
 
 def machine_info() -> dict[str, str]:
@@ -341,6 +357,7 @@ def run_one(result: Result, tpr: Path, runs: Path, gmx: list[str], env: dict[str
             result.status, result.note = "failed", f"took longer than {timeout} s; use fewer steps"
             return tune
         result.gpu_temp_c, result.gpu_clock_mhz = watch.stop()
+        result.power = battery_state()
         result.wall_s = round(time.time() - start, 1)
         (folder / "mdrun.out").write_text(proc.stdout + proc.stderr)
         output = proc.stdout + proc.stderr
@@ -376,6 +393,8 @@ def finalise(result: Result, samples: list[Result]) -> None:
     last = samples[-1]
     for key in ("atoms", "nsteps", "hours_per_ns", "matom_steps_per_s", "note", "status"):
         setattr(result, key, getattr(last, key))
+    states = list(dict.fromkeys(t.power for t in samples if t.power))
+    result.power = "/".join(states)
     speeds = [t.ns_per_day for t in samples]
     mean = sum(speeds) / len(speeds)
     result.ns_per_day = round(mean, 3)
@@ -727,6 +746,11 @@ def write_reports(out: Path, results: list[Result], machine: dict, gmx: dict, st
                            f"{info['gpu_clock_late_mhz']:.0f} MHz." if "gpu_temp_max_c" in info else ""),
                         "A drop of more than a few percent means the machine slows down under long runs "
                         "(heat or power limits): expect the end value in production."]
+    limited = sorted({r.power for r in results if any(state in r.power for state in LIMITED_POWER)})
+    if limited:
+        summary += ["", f"**Power warning:** the battery was {' / '.join(limited).lower()} during some runs. Many "
+                    "laptops cap the GPU (and CPU) power while charging or on battery, which can halve the speed "
+                    "and change which set-up wins. Rerun on mains power with a full battery."]
     clocks = [r.gpu_clock_mhz for r in results if r.gpu_clock_mhz and r.mode != "cpu" and r.status == "ok"]
     if clocks and min(clocks) < 0.8 * max(clocks):
         summary += ["", f"**Heat warning:** the GPU clock ranged from {min(clocks):.0f} to {max(clocks):.0f} MHz between "
@@ -881,6 +905,10 @@ def main(argv: list[str] | None = None) -> int:
     say(f"CPU {machine.get('cpu', '?')} · {machine.get('logical_cpus', '?')} logical CPUs"
         + (f" · GPU {machine['gpus']}" if machine.get("gpus") else " · no NVIDIA GPU found"))
     has_gpu = gpu_available(info, machine)
+    battery = battery_state()
+    if battery in LIMITED_POWER:
+        say(f"Warning: the battery is {battery.lower()}. Laptops often cap GPU power while charging or on "
+            "battery, which can halve the speed; benchmark on mains power with a full battery.")
     if args.modes == "auto":
         modes = ["cpu"] + (["gpu-nb", "gpu-all"] if has_gpu else [])
     else:
@@ -974,6 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
             finalise(result, st["samples"])
             say(f"    {trial.ns_per_day:.1f} ns/day · {trial.ms_per_step} ms/step"
                 + (f" · {trial.atoms:,} atoms" if trial.atoms else "") + gpu
+                + (f" · battery {trial.power.lower()}" if trial.power in LIMITED_POWER else "")
                 + (f" · {trial.note}" if trial.note else ""))
             write_reports(out, results, machine, info, started)  # partial results survive a stop
     for result in runnable:

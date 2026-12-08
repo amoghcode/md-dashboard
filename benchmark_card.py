@@ -296,6 +296,10 @@ class BenchmarkCard(Vertical):
             cpu = f"{ranks}×{int(row['threads']) // ranks}" if ranks > 1 and row["threads"].isdigit() else row["threads"]
             table.add_row(row["system"], row["atoms"], row["mode_title"], cpu, cell, row["note"])
         parts: list = [table]
+        if any(state in (r.get("power") or "") for r in rows for state in bm.LIMITED_POWER):
+            parts.append(Text("Power warning: the battery was charging or discharging during some runs. Laptops "
+                              "often cap GPU power then, which can halve the speed. Rerun with a full battery.",
+                              style="yellow"))
         clocks = [float(r["gpu_clock_mhz"]) for r in rows if r.get("gpu_clock_mhz") and r["mode"] != "cpu"
                   and r["status"] == "ok"]
         if clocks and min(clocks) < 0.8 * max(clocks):
