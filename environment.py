@@ -16,7 +16,10 @@ from typing import Any, Sequence
 
 MINIMUM_PYTHON = (3, 10)
 DEVELOPMENT_PACKAGES = {"pytest"}
-OPTIONAL_PACKAGES = ("MDAnalysis", "biopython")
+OPTIONAL_PACKAGES = ("MDAnalysis", "biopython", "pdbfixer")
+OPTIONAL_PURPOSE = {
+    "pdbfixer": "GROMACS-TUI 'Fetch': rebuilds missing atoms and loops in PDB structures (installs OpenMM).",
+}
 VERSION_PATTERN = re.compile(r"GROMACS version:\s*([^\s]+)", re.IGNORECASE)
 GPU_SUPPORT_PATTERN = re.compile(r"GPU support:\s*([^\r\n]+)", re.IGNORECASE)
 NVIDIA_GPU_QUERY = (
@@ -87,7 +90,8 @@ class EnvironmentReport:
 
 # Hosts the dashboard downloads from: Python packages, GROMACS sources, force-field ports.
 INTERNET_HOSTS = (("pypi.org", "Python packages"), ("manual.gromacs.org", "latest GROMACS version"),
-                  ("ftp.gromacs.org", "GROMACS source"), ("mackerell.umaryland.edu", "CHARMM36 force field"))
+                  ("ftp.gromacs.org", "GROMACS source"), ("mackerell.umaryland.edu", "CHARMM36 force field"),
+                  ("files.rcsb.org", "PDB structures (Fetch)"))
 
 
 def _reachable(host: str, timeout: float = 3.0) -> bool:
@@ -561,7 +565,8 @@ def _package_check(name: str, *, optional: bool = False, spec: str | None = None
     except importlib.metadata.PackageNotFoundError:
         if optional:
             return EnvironmentCheck(
-                name, "optional", "Not installed; this package is optional.", install_spec=spec or name
+                name, "optional", "Not installed; this package is optional."
+                + (f" Used by: {OPTIONAL_PURPOSE[name]}" if name in OPTIONAL_PURPOSE else ""), install_spec=spec or name
             )
         return EnvironmentCheck(
             name,
@@ -573,7 +578,8 @@ def _package_check(name: str, *, optional: bool = False, spec: str | None = None
     return EnvironmentCheck(
         name,
         "ready" if not optional else "optional",
-        f"Installed{f' ({version})' if version else ''}." + (" Optional package." if optional else ""),
+        f"Installed{f' ({version})' if version else ''}." + (" Optional package." if optional else "")
+        + (f" Used by: {OPTIONAL_PURPOSE[name]}" if optional and name in OPTIONAL_PURPOSE else ""),
     )
 
 

@@ -1,0 +1,114 @@
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+import prep_pipeline as pp
+
+PDB = """\
+CRYST1   10.000   10.000   10.000  90.00  90.00  90.00 P 1           1
+ATOM      1  N   GLY A   1       0.000   0.000   0.000  1.00  0.00           N
+ATOM      2  CA AGLY A   1       1.000   0.000   0.000  0.50  0.00           C
+ATOM      3  CA BGLY A   1       1.100   0.000   0.000  0.50  0.00           C
+HETATM    4  N   MSE A   2       2.000   0.000   0.000  1.00  0.00           N
+HETATM    5 SE   MSE A   2       3.000   0.000   0.000  1.00  0.00          SE
+ATOM      6  N   ALA B   1       5.000   0.000   0.000  1.00  0.00           N
+HETATM    7  O   HOH A 101       9.000   0.000   0.000  1.00  0.00           O
+HETATM    8 ZN    ZN A 102       8.000   0.000   0.000  1.00  0.00          ZN
+END
+"""
+
+
+def fake_get(url, timeout=30):
+    if url.endswith(".pdb"):
+        return PDB.encode()
+    return json.dumps({"struct": {"title": "Test"}, "exptl": [{"method": "X-RAY DIFFRACTION"}],
+                       "rcsb_entry_info": {"resolution_combined": [1.5]}}).encode()
+
+
+def test_user_path_accepts_windows_and_quotes():
+    assert pp.user_path(r"D:\test-md\2QV8.pdb") == Path("/mnt/d/test-md/2QV8.pdb")
+    assert pp.user_path('"/tmp/a b"') == Path("/tmp/a b")
+
+
+def test_fetch_cleans_and_keeps_modified_residues(tmp_path):
+    result = pp.fetch_pdb("1abc", tmp_path, chains=["A"], get=fake_get)
+    lines = result.path.read_text().splitlines()
+    atoms = [l for l in lines if l.startswith("ATOM")]
+    assert result.path.name == "1ABC_clean.pdb" and (tmp_path / "1ABC.pdb").exists()
+    assert not any(l.startswith("HETATM") for l in lines)
+    assert any(" SD  MET A   2" in l for l in atoms)          # MSE -> MET, SE -> SD
+    assert sum(" CA " in l for l in atoms) == 1               # altloc B dropped
+    assert not any(l[21] == "B" for l in atoms)               # chain filter
+    assert result.removed == {"HOH": 1, "ZN": 1} and result.chains == ["A", "B"]
+    assert result.title == "Test" and result.resolution == 1.5
+
+
+def test_fetch_rejects_bad_ids_and_missing_chains(tmp_path):
+    with pytest.raises(ValueError, match="not a PDB ID"):
+        pp.fetch_pdb("XYZ", tmp_path, get=fake_get)
+    with pytest.raises(ValueError, match="no chain"):
+        pp.fetch_pdb("1abc", tmp_path, chains=["Q"], get=fake_get)
+
+
+def _gro(path, n):
+    lines = ["t", str(n)] + [f"    1SOL     OW{i + 1:>5}   0.000   0.000   0.000" for i in range(n)] + ["   1.0   1.0   1.0"]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _charmm_folder(tmp_path):
+    base = tmp_path / "cg"
+    base.mkdir()
+    (base / "topol.top").write_text("[ moleculetype ]\nSOL 2\n[ atoms ]\n1 OW 1 SOL OW 1 0 16\n"
+                                    "[ system ]\nx\n[ molecules ]\nSOL 3\n")
+    (base / "step6.0_minimization.mdp").write_text("integrator = steep\n")
+    (base / "step7_production.mdp").write_text("integrator = md\n")
+    _gro(base / "step5_input.gro", 3)
+    _gro(base / "step5_input_other.gro", 5)
+    return base
+
+
+def test_ready_made_lists_structures_and_prefers_topology_match(tmp_path):
+    base = _charmm_folder(tmp_path)
+    system = pp.detect_ready_made(base)
+    assert system.expected_atoms == 3
+    assert [name for name, _ in system.candidates] == ["step5_input.gro", "step5_input_other.gro"]
+    assert system.structure.name == "step5_input.gro"
+    chosen = pp.detect_ready_made(base, "step5_input_other.gro")
+    assert chosen.structure.name == "step5_input_other.gro"
+    assert chosen.stages[0]["coords"] == "step5_input_other.gro"
+    assert any("WARNING" in note for note in chosen.notes)
+
+
+def test_stop_marks_dead_step_and_start_over_archives(tmp_path):
+    project = pp.Project(tmp_path)
+    project.settings = pp.Settings(mode="pdb", structure="x.pdb")
+    project._reset_records()
+    project.records["topology"].status = "running"
+    project.save()
+    assert project.stop("topology") is False                 # no process: just marked stopped
+    assert project.records["topology"].status == "stopped"
+    archive = project.start_over()
+    assert archive and archive.exists() and not project.exists()
+
+
+def test_force_stop_kills_a_step_that_ignores_sigterm(tmp_path):
+    fake = tmp_path / "gmx"
+    fake.write_text("#!/bin/bash\ntrap '' TERM\nsleep 60\n")
+    fake.chmod(0o755)
+    (tmp_path / "in.pdb").write_text(PDB)
+    project = pp.Project(tmp_path / "p")
+    project.create(pp.Settings(mode="pdb", structure=str(tmp_path / "in.pdb"), forcefield="charmm27",
+                               water="tip3p", family="charmm"))
+    project.launch("topology", (str(fake),), dict(os.environ), None)
+    time.sleep(1)
+    assert project.stop("topology") is True
+    time.sleep(1)
+    assert project._alive("topology")                       # SIGTERM ignored
+    project.stop("topology", force=True)
+    time.sleep(1)
+    project.refresh()
+    assert not project._alive("topology") and project.records["topology"].status != "running"

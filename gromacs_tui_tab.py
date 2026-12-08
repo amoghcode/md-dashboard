@@ -74,6 +74,13 @@ class GromacsPrepPane(Horizontal):
     .prep-grid > Static { padding-top: 1; color: $text-muted; }
     #prep-mode { width: 100%; height: auto; }
     #prep-prepared-fields, #prep-ready-fields { height: auto; display: none; }
+    #prep-ready-structure-fields { height: auto; display: none; }
+    #prep-fetch-fields { height: auto; }
+    #prep-fetch-row { height: auto; }
+    #prep-fetch-row Input { width: 1fr; }
+    #prep-pdbid { max-width: 22; }
+    #prep-fetch-row Button { margin: 0 0 0 1; }
+    #prep-fetch-status { height: auto; }
     #prep-structure-fields, #prep-ff-fields, #prep-protocol-fields { height: auto; }
     #prep-detect { height: auto; margin-top: 1; }
     #prep-steps { height: auto; max-height: 16; }
@@ -103,6 +110,8 @@ class GromacsPrepPane(Horizontal):
         self.water_options: list[tuple[str, str]] = []
         self.forcefield_dirs: dict[str, Path] = {}
         self.detected: pp.ReadyMade | None = None
+        self.stop_requested: tuple[str, float] | None = None  # (step, time) of the last Stop press
+        self.filling_structures = False
 
     # The project's steps: the fixed build steps, or a ready-made system's own stages.
     def _steps(self) -> tuple[pp.Step, ...]:
@@ -134,6 +143,8 @@ class GromacsPrepPane(Horizontal):
                 with Horizontal(classes="prep-actions"):
                     yield Button("Open", id="prep-open", variant="primary")
                     yield Button("Create project", id="prep-create", variant="success")
+                    yield Button("Close", id="prep-close", disabled=True)
+                    yield Button("Start over", id="prep-reset", variant="warning", disabled=True)
                 yield Static("", id="prep-project-status", classes="status-line")
             with Vertical(classes="prep-card") as card:
                 card.border_title = "Starting point"
@@ -147,10 +158,25 @@ class GromacsPrepPane(Horizontal):
                                  "folder above (the output folder); the original is not changed.",
                                  classes="field-label")
                     yield Input(placeholder="/path/to/charmm-gui-1234567/gromacs", id="prep-source")
+                    with Vertical(id="prep-ready-structure-fields"):
+                        yield Static("Structure (the folder holds several)", classes="field-label")
+                        yield Select([], id="prep-ready-structure", prompt="Choose the starting structure")
                     yield Static("", id="prep-detect")
                 with Vertical(id="prep-structure-fields"):
                     yield Static("Structure file (.pdb or .gro)", classes="field-label")
                     yield Input(placeholder="/path/to/protein.pdb", id="prep-structure")
+                    with Vertical(id="prep-fetch-fields"):
+                        yield Static("…or fetch it from the Protein Data Bank (saved in <project folder>/downloads)",
+                                     classes="field-label")
+                        with Horizontal(id="prep-fetch-row"):
+                            yield Input(placeholder="PDB ID, e.g. 1L2Y", id="prep-pdbid")
+                            yield Input(placeholder="chains, e.g. A,B (optional)", id="prep-chains")
+                            yield Button("Fetch", id="prep-fetch", variant="primary")
+                        yield Checkbox("Protein only: model 1, altloc A, MSE→MET, drop waters/ligands/ions",
+                                       value=True, id="prep-clean")
+                        yield Checkbox("Rebuild missing atoms and internal loops (PDBFixer)", value=True,
+                                       id="prep-fix")
+                        yield Static("", id="prep-fetch-status")
                 with Vertical(id="prep-prepared-fields"):
                     yield Static("Topology (.top); files it #includes beside it are copied too", classes="field-label")
                     yield Input(placeholder="/path/to/topol.top", id="prep-topology")
@@ -233,7 +259,75 @@ class GromacsPrepPane(Horizontal):
             if (Path(last) / pp.META / "project.json").exists():
                 self._open_project(Path(last), quiet=True)
         self.load_forcefields()
+        self._check_pdbfixer()
         self.set_interval(1.0, self._poll)
+
+    def _check_pdbfixer(self) -> None:
+        fix = self.query_one("#prep-fix", Checkbox)
+        import importlib
+        importlib.invalidate_caches()  # notice an install done on the Home tab meanwhile
+        if pp.pdbfixer_available():
+            fix.disabled, fix.label = False, "Rebuild missing atoms and internal loops (PDBFixer)"
+        else:
+            fix.value, fix.disabled = False, True
+            fix.label = "Rebuild missing atoms (needs PDBFixer: install it on the Home tab)"
+
+    def _fetch(self) -> None:
+        folder = self._folder()
+        if not folder:
+            self.app.notify("Enter the project folder first; the download is saved in its downloads/ folder.",
+                            severity="warning")
+            return
+        pdb_id = self.query_one("#prep-pdbid", Input).value.strip()
+        if not pdb_id:
+            self.app.notify("Enter a PDB ID, e.g. 1L2Y.", severity="warning")
+            return
+        self._check_pdbfixer()
+        chains = [c for c in re.split(r"[,\s]+", self.query_one("#prep-chains", Input).value) if c]
+        self.query_one("#prep-fetch", Button).disabled = True
+        self.query_one("#prep-fetch-status", Static).update(Text(f"Downloading {pdb_id.upper()} from RCSB…",
+                                                                  style="dim"))
+        self._fetch_worker(pdb_id, folder / "downloads", self.query_one("#prep-clean", Checkbox).value,
+                           chains, self.query_one("#prep-fix", Checkbox).value)
+
+    @work(thread=True, exclusive=True, group="prep-fetch")
+    def _fetch_worker(self, pdb_id: str, destination: Path, clean: bool, chains: list[str], fix: bool) -> None:
+        try:
+            result = pp.fetch_pdb(pdb_id, destination, protein_only=clean, chains=chains)
+            notes = list(result.notes)
+            path = result.path
+            if fix:
+                path, fixed = pp.repair_pdb(path)
+                notes += fixed
+            outcome: tuple | str = (result, path, notes)
+        except Exception as error:  # network, parsing or PDBFixer problems are shown, not raised
+            outcome = str(error)
+        self.app.call_from_thread(self._fetched, outcome)
+
+    def _fetched(self, outcome) -> None:
+        self.query_one("#prep-fetch", Button).disabled = False
+        status = self.query_one("#prep-fetch-status", Static)
+        if isinstance(outcome, str):
+            status.update(Text(outcome, style="red"))
+            return
+        result, path, notes = outcome
+        self.query_one("#prep-structure", Input).value = str(path)
+        text = Text()
+        text.append(f"✓ {result.raw.stem}", style="bold green")
+        if result.title:
+            text.append(f" · {result.title}", style="green")
+        details = [d for d in (result.method.title() if result.method else "",
+                               f"{result.resolution:.2f} Å" if result.resolution else "",
+                               "chains " + ", ".join(result.chains) if result.chains else "") if d]
+        if details:
+            text.append("\n" + " · ".join(details), style="dim")
+        if result.removed:
+            text.append("\nRemoved: " + ", ".join(f"{n} {name}" for name, n in sorted(result.removed.items())),
+                        style="dim")
+        for note in notes:
+            text.append("\n" + note, style="yellow" if note.startswith("Contains") else "dim")
+        text.append(f"\nStructure set to {path.name}. Check it, then press Create project.", style="dim")
+        status.update(text)
 
     # ------------------------------------------------------------- gmx and FFs
     def _current_gmx(self) -> tuple[str, ...]:
@@ -303,6 +397,7 @@ class GromacsPrepPane(Horizontal):
         ready = mode == "readymade"
         self.query_one("#prep-prepared-fields").display = mode == "prepared"
         self.query_one("#prep-ignh").display = mode == "pdb"
+        self.query_one("#prep-fetch-fields").display = mode == "pdb" and not self.project
         self.query_one("#prep-ready-fields").display = ready
         for widget_id in ("#prep-structure-fields", "#prep-ff-fields", "#prep-protocol-fields"):
             self.query_one(widget_id).display = not ready
@@ -324,15 +419,23 @@ class GromacsPrepPane(Horizontal):
         if self.detected:
             self.detected = None
             self._preview_steps()
+        self.query_one("#prep-ready-structure-fields").display = False
         if not raw:
             self.query_one("#prep-detect", Static).update("")
             return
-        self._detect_worker(Path(raw).expanduser())
+        self._detect_worker(pp.user_path(raw))
+
+    @on(Select.Changed, "#prep-ready-structure")
+    def _ready_structure_changed(self, event: Select.Changed) -> None:
+        if self.filling_structures or self.project or not isinstance(event.value, str):
+            return
+        if self.detected and event.value != self.detected.structure.name:
+            self._detect_worker(self.detected.folder, event.value)
 
     @work(thread=True, exclusive=True, group="prep-detect")
-    def _detect_worker(self, folder: Path) -> None:
+    def _detect_worker(self, folder: Path, structure: str | None = None) -> None:
         try:
-            result: pp.ReadyMade | str = pp.detect_ready_made(folder)
+            result: pp.ReadyMade | str = pp.detect_ready_made(folder, structure)
         except (OSError, ValueError) as error:
             result = str(error)
         self.app.call_from_thread(self._show_detection, result)
@@ -345,6 +448,18 @@ class GromacsPrepPane(Horizontal):
             return
         self.detected = result
         self._preview_steps()
+        fields = self.query_one("#prep-ready-structure-fields")
+        fields.display = len(result.candidates) > 1
+        if len(result.candidates) > 1:
+            self.filling_structures = True
+            try:
+                select = self.query_one("#prep-ready-structure", Select)
+                select.set_options([(f"{name}" + (f"  ({atoms:,} atoms)" if atoms else "")
+                                     + ("  ✓ matches topol.top" if atoms and atoms == result.expected_atoms else ""),
+                                     name) for name, atoms in result.candidates])
+                select.value = result.structure.name
+            finally:
+                self.call_after_refresh(setattr, self, "filling_structures", False)
         widget.update(self._system_summary(result.layout, result.forcefield, result.structure.name, result.atoms,
                                            result.index is not None, result.stages, result.notes))
 
@@ -365,7 +480,7 @@ class GromacsPrepPane(Horizontal):
 
     @on(Input.Changed, "#prep-topology")
     def _topology_changed(self, event: Input.Changed) -> None:
-        path = Path(event.value.strip()).expanduser()
+        path = pp.user_path(event.value)
         if not path.is_file():
             return
         forcefield, water = pp.detect_from_topology(path)
@@ -395,10 +510,14 @@ class GromacsPrepPane(Horizontal):
         s = pp.Settings(**vars(base)) if base else pp.Settings()
         if base is None:
             s.mode = self._mode()
-            s.structure = self.query_one("#prep-structure", Input).value.strip()
-            s.topology = self.query_one("#prep-topology", Input).value.strip()
+            for attr, widget_id in (("structure", "#prep-structure"), ("topology", "#prep-topology")):
+                raw = self.query_one(widget_id, Input).value.strip()
+                setattr(s, attr, str(pp.user_path(raw)) if raw else "")
             s.start_at = str(self.query_one("#prep-start", Select).value)
-            s.source = self.query_one("#prep-source", Input).value.strip()
+            s.source = str(pp.user_path(self.query_one("#prep-source", Input).value)) \
+                if self.query_one("#prep-source", Input).value.strip() else ""
+            if s.mode == "readymade" and self.detected:
+                s.structure = str(self.detected.structure)
         s.device = str(self.query_one("#prep-device", Select).value)
         s.maxwarn = int(self._number("#prep-maxwarn", "Allowed warnings", cast=int, minimum=0))
         if s.mode == "readymade":
@@ -449,16 +568,79 @@ class GromacsPrepPane(Horizontal):
                                  ("#prep-dt", s.dt_fs), ("#prep-maxwarn", s.maxwarn)):
             self.query_one(widget_id, Input).value = f"{value:g}" if isinstance(value, float) else str(value)
         self.query_one("#prep-solgroup", Input).value = s.solvent_group
-        for widget_id in ("#prep-mode", "#prep-structure", "#prep-topology", "#prep-start", "#prep-source"):
-            self.query_one(widget_id).disabled = True
+        self._lock_inputs(True)
+        self.query_one("#prep-fetch-fields").display = False
+
+    LOCKED_INPUTS = ("#prep-mode", "#prep-structure", "#prep-topology", "#prep-start", "#prep-source",
+                     "#prep-ready-structure")
+
+    def _lock_inputs(self, locked: bool) -> None:
+        """While a project is open its starting point is fixed; Close or Start over unlocks it."""
+        for widget_id in self.LOCKED_INPUTS:
+            self.query_one(widget_id).disabled = locked
 
     # ---------------------------------------------------------------- project
     def _folder(self) -> Path | None:
         raw = self.query_one("#prep-folder", Input).value.strip()
-        return Path(raw).expanduser() if raw else None
+        return pp.user_path(raw) if raw else None
+
+    @on(Input.Submitted, "#prep-folder")
+    def _folder_submitted(self) -> None:
+        if folder := self._folder():
+            self._open_project(folder)
+
+    def _close_project(self, message: str = "") -> None:
+        """Leave the open project (its runs keep going) and unlock the form for a new set-up."""
+        self.project = None
+        self.run_all = False
+        self.stop_requested = None
+        self.monitor, self.monitor_key = None, ""
+        self.mdp_loaded_for, self.mdp_dirty = "", False
+        self.log_key, self.log_offset = "", 0
+        self._lock_inputs(False)
+        self.query_one("#prep-create", Button).disabled = False
+        self.query_one("#prep-save", Button).disabled = True
+        self.query_one("#prep-close", Button).disabled = True
+        self.query_one("#prep-reset", Button).disabled = True
+        self.query_one("#prep-log", RichLog).clear()
+        self.query_one("#prep-progress-text", Static).update("")
+        self.query_one("#prep-bar", ProgressBar).display = False
+        self.query_one("#prep-project-status", Static).update(Text(message, style="yellow") if message else "")
+        self._mode_changed()
+        source = self.query_one("#prep-source", Input).value.strip()
+        if self._mode() == "readymade" and source:
+            self._detect_worker(pp.user_path(source))
+        self._preview_steps()
+
+    def _start_over(self) -> None:
+        project = self.project
+        if not project:
+            return
+        if project.running_step():
+            self.app.notify("A step is still running; stop it first.", severity="warning")
+            return
+
+        def go(ok: bool | None) -> None:
+            if not ok or not self.project:
+                return
+            try:
+                archive = self.project.start_over()
+            except (OSError, ValueError) as error:
+                self.app.notify(str(error), severity="error")
+                return
+            self._close_project(
+                "Set up again: choose the starting point and structure, then press Create project. "
+                + (f"Old step states archived in {pp.META}/{archive.name}." if archive else ""))
+
+        self.app.push_screen(ConfirmDialog(
+            f"Start over in {project.root}?\n\nThe step states and settings are reset so you can choose a "
+            "new structure, force field or starting point. Files already in the folder are kept (and "
+            "overwritten by the new run where names match); the old project.json is archived."), go)
 
     def _open_project(self, folder: Path, quiet: bool = False) -> None:
         project = pp.Project(folder)
+        if self.project and project.root != self.project.root:
+            self._close_project()  # switching folders: forget the previous project in the UI
         if not project.exists():
             self.query_one("#prep-project-status", Static).update(
                 Text("No project in that folder yet. Fill in the starting point and press Create project.",
@@ -480,6 +662,8 @@ class GromacsPrepPane(Horizontal):
         self.query_one("#prep-project-status", Static).update(opened)
         self.query_one("#prep-save", Button).disabled = False
         self.query_one("#prep-create", Button).disabled = True
+        self.query_one("#prep-close", Button).disabled = False
+        self.query_one("#prep-reset", Button).disabled = False
         self.selected = project.running_step() or project.next_step() or project.step_keys[-1]
         self.load_forcefields()
         self._render_steps(force=True)
@@ -631,6 +815,8 @@ class GromacsPrepPane(Horizontal):
         info.append(f"  ({step.tool})\n", style="dim")
         info.append(step.summary + "\n")
         project = self.project
+        if not project:
+            info.append("\nCreate or open a project (top left) to run steps.", style="yellow")
         if project:
             record = project.records[key]
             status = self._status(key)
@@ -685,8 +871,13 @@ class GromacsPrepPane(Horizontal):
         self.query_one("#prep-run", Button).label = "Re-run step" if project and \
             project.records[key].status in ("done", "failed", "stopped") else "Run step"
         self.query_one("#prep-run-all", Button).disabled = not project or bool(running) or project.next_step() is None
-        self.query_one("#prep-stop", Button).disabled = not running
+        stop = self.query_one("#prep-stop", Button)
+        stop.disabled = not running
+        forcing = bool(running and self.stop_requested and self.stop_requested[0] == running
+                       and time.time() - self.stop_requested[1] > 15)
+        stop.label = "Force stop" if forcing else "Stop"
         self.query_one("#prep-continue", Button).disabled = not (project and not running and project.can_continue(key))
+        self.query_one("#prep-reset", Button).disabled = not project or bool(running)
 
     # -------------------------------------------------------------- run/stop
     def _launch(self, key: str, resume: bool = False) -> bool:
@@ -744,12 +935,28 @@ class GromacsPrepPane(Horizontal):
     def _stop(self) -> None:
         if not self.project or not (key := self.project.running_step()):
             return
+        if str(self.query_one("#prep-stop", Button).label) == "Force stop":
+            def kill(ok: bool | None) -> None:
+                if ok and self.project:
+                    self.project.stop(key, force=True)
+                    self.query_one("#prep-progress-text", Static).update("Killed.")
+            self.app.push_screen(ConfirmDialog(
+                "The step has not stopped after SIGTERM. Kill it now (SIGKILL)? No checkpoint is written, "
+                "so it cannot be continued, only re-run."), kill)
+            return
 
         def go(ok: bool | None) -> None:
             if ok and self.project:
                 self.run_all = False
-                self.project.stop(key)
-                self.query_one("#prep-progress-text", Static).update("Stopping… mdrun writes a checkpoint first.")
+                self.stop_requested = (key, time.time())
+                if self.project.stop(key):
+                    self.query_one("#prep-progress-text", Static).update(
+                        "Stopping… mdrun writes a checkpoint first. If it has not stopped in 15 s, "
+                        "the button becomes Force stop.")
+                else:
+                    self.query_one("#prep-progress-text", Static).update("The step's process had already ended.")
+                self._render_steps(force=True)
+                self._refresh_info()
 
         step = self._by_key()[key]
         extra = " mdrun writes a checkpoint, so you can continue later." if step.mdrun else ""
@@ -779,6 +986,9 @@ class GromacsPrepPane(Horizontal):
         handlers = {
             "prep-open": lambda: self._folder() and self._open_project(self._folder()),
             "prep-create": self._create_project,
+            "prep-fetch": self._fetch,
+            "prep-close": lambda: self._close_project("Project closed. Its running steps (if any) continue."),
+            "prep-reset": self._start_over,
             "prep-save": self._save_settings,
             "prep-run": self._run_selected,
             "prep-run-all": self._run_all,
@@ -796,6 +1006,8 @@ class GromacsPrepPane(Horizontal):
         gmx = self._current_gmx()
         if gmx != self.gmx and gmx != getattr(self, "loading_gmx", None):
             self.load_forcefields()  # the GROMACS chosen on Home changed
+        if self.query_one("#prep-fix", Checkbox).disabled and int(time.time()) % 5 == 0:
+            self._check_pdbfixer()
         project = self.project
         if not project:
             return
@@ -804,8 +1016,7 @@ class GromacsPrepPane(Horizontal):
         self._render_steps()
         self._tail_log()
         self._update_progress()
-        if project.running_step():
-            self._update_buttons()
+        self._update_buttons()  # also after a step ends while another step is selected
 
     def _on_finished(self, key: str) -> None:
         record = self.project.records[key]
@@ -892,6 +1103,13 @@ class GromacsPrepPane(Horizontal):
         step = self._by_key()[key]
         record = project.records[key]
         elapsed = time.time() - (record.started or time.time())
+        if self.stop_requested and self.stop_requested[0] == key:
+            waited = time.time() - self.stop_requested[1]
+            text_widget.update(Text(f"■ Stopping {step.title} ({_duration(waited)})" +
+                                    (" — not responding: press Force stop." if waited > 15 else
+                                     "… mdrun writes a checkpoint first."), style="yellow"))
+            bar.display = False
+            return
         if not step.mdrun or step.kind == "em":
             text_widget.update(Text(f"▶ Running · {_duration(elapsed)}", style="yellow"))
             bar.display = False
